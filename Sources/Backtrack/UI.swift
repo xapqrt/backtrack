@@ -187,6 +187,34 @@ struct Ring: View {
     }
 }
 
+// MARK: dialogs — always as sheets on the main window
+
+/// Menu-bar (accessory) apps can lose a free-floating modal dialog behind other windows, leaving
+/// the app blocked on something you can't see. Attaching it as a sheet keeps it on top of Backtrack.
+@MainActor
+func presentPanel(_ panel: NSSavePanel, _ done: @escaping (NSApplication.ModalResponse) -> Void) {
+    if let w = NSApp.windows.first(where: { $0.identifier?.rawValue == "main" && $0.isVisible }) {
+        NSApp.activate()
+        w.makeKeyAndOrderFront(nil)
+        panel.beginSheetModal(for: w, completionHandler: done)
+    } else {
+        NSApp.activate()
+        done(panel.runModal())
+    }
+}
+
+@MainActor
+func presentAlert(_ alert: NSAlert, _ done: @escaping (NSApplication.ModalResponse) -> Void) {
+    if let w = NSApp.windows.first(where: { $0.identifier?.rawValue == "main" && $0.isVisible }) {
+        NSApp.activate()
+        w.makeKeyAndOrderFront(nil)
+        alert.beginSheetModal(for: w, completionHandler: done)
+    } else {
+        NSApp.activate()
+        done(alert.runModal())
+    }
+}
+
 // MARK: sounds — loaded once at launch so a hotkey's feedback is instant
 
 @MainActor

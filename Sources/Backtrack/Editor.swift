@@ -367,9 +367,16 @@ final class EditorModel: ObservableObject {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.mpeg4Movie]
         panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + ".mp4"
-        panel.directoryURL = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
-        guard panel.runModal() == .OK, let dest = panel.url else { return }
-        run(to: dest, res: res, codec: codec) { NSWorkspace.shared.activateFileViewerSelecting([dest]) }
+        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        panel.canCreateDirectories = true
+        presentPanel(panel) { [weak self] resp in
+            guard resp == .OK, let dest = panel.url, let self else { return }
+            guard dest.standardizedFileURL != self.url.standardizedFileURL else {
+                self.message = "Choose a different name — that's the original clip"
+                return
+            }
+            self.run(to: dest, res: res, codec: codec) { NSWorkspace.shared.activateFileViewerSelecting([dest]) }
+        }
     }
 
     private func run(to dest: URL, res: ExportResolution, codec: Codec?, done: @escaping () -> Void) {

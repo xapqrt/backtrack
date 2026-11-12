@@ -157,7 +157,8 @@ struct SettingsView: View {
         p.canChooseFiles = false
         p.canCreateDirectories = true
         p.directoryURL = s.libraryURL
-        if p.runModal() == .OK, let u = p.url {
+        presentPanel(p) { resp in
+            guard resp == .OK, let u = p.url else { return }
             s.libraryPath = u.path
             Library.shared.refresh()
         }

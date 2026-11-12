@@ -263,9 +263,18 @@ final class AppModel: ObservableObject {
             a.addButton(withTitle: "Cancel")
             a.showsSuppressionButton = true
             a.suppressionButton?.title = "Don't ask again"
-            guard a.runModal() == .alertFirstButtonReturn else { return }
-            if a.suppressionButton?.state == .on { settings.confirmUploads = false }
+            presentAlert(a) { [weak self] resp in
+                guard let self, resp == .alertFirstButtonReturn else { return }
+                if a.suppressionButton?.state == .on { self.settings.confirmUploads = false }
+                self.upload(clip)
+            }
+            return
         }
+        upload(clip)
+    }
+
+    private func upload(_ clip: Clip) {
+        guard sharing[clip.url] == nil else { return }
         sharing[clip.url] = 0
         let needsPrep = !clip.isImage
         Task {

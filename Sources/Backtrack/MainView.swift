@@ -676,7 +676,7 @@ func copyFile(_ url: URL) {
 }
 
 @MainActor
-func renamePrompt(_ clip: Clip, done: (URL) -> Void) {
+func renamePrompt(_ clip: Clip, done: @escaping (URL) -> Void) {
     let alert = NSAlert()
     alert.messageText = "Rename"
     alert.addButton(withTitle: "Rename")
@@ -685,8 +685,8 @@ func renamePrompt(_ clip: Clip, done: (URL) -> Void) {
     field.stringValue = clip.name
     alert.accessoryView = field
     alert.window.initialFirstResponder = field
-    if alert.runModal() == .alertFirstButtonReturn, let u = Library.shared.rename(clip, to: field.stringValue) {
-        done(u)
+    presentAlert(alert) { resp in
+        if resp == .alertFirstButtonReturn, let u = Library.shared.rename(clip, to: field.stringValue) { done(u) }
     }
 }
 
