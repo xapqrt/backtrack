@@ -40,6 +40,9 @@ final class AppModel: ObservableObject {
     @Published var selectedClip: URL?
     @Published var page: LibraryPage = .all
     @Published var showingSettings = false
+    @Published var showingShared = false
+    /// The item whose link was just created — the UI pops the link open so it can't be missed.
+    @Published var justShared: URL?
     /// Upload progress per item (nil = idle). 0…1 for preparing+uploading combined.
     @Published var sharing: [URL: Double] = [:]
     @Published var cpu: Double = 0
@@ -152,13 +155,14 @@ final class AppModel: ObservableObject {
         }
         guard !saving else { return }
         saving = true
+        Sounds.play("Tink")
+        HUD.show("Clipping last \(Self.mmss(bufferedSeconds))…", symbol: "gobackward")
         let secs = bufferedSeconds
         engine.saveReplay { [weak self] result in
             guard let self else { return }
             self.saving = false
             switch result {
             case .success:
-                if self.settings.playSound { NSSound(named: "Tink")?.play() }
                 HUD.show("Clipped last \(Self.mmss(secs))", symbol: "checkmark")
                 Library.shared.refresh()
             case .failure(let e):
@@ -173,15 +177,21 @@ final class AppModel: ObservableObject {
     private var recordToken = 0
 
     func toggleRecording() {
+        CaptureEngine.trace("hotkey: toggleRecording")
         if recordPending || recordingSeconds != nil || engine.isRecording {
             let wasPending = recordPending && recordingSeconds == nil
             recordPending = false
             if wasPending { return }   // the pending start sees the flag and bails out
+            // Feedback first, on the key press itself; the file finishes in the background.
+            Sounds.play("Bottle")
+            HUD.show("Recording saved", symbol: "checkmark")
+            let secs = recordingSeconds
+            recordingSeconds = nil
+            onStatusChange?()
+            CaptureEngine.trace("record: stop feedback shown")
             Task {
                 await engine.finishRecording()
-                recordingSeconds = nil
-                if settings.playSound { NSSound(named: "Pop")?.play() }
-                HUD.show("Recording saved", symbol: "checkmark")
+                _ = secs
                 if !settings.replayEnabled { await engine.stop() }
                 Library.shared.refresh()
                 syncState()
@@ -190,6 +200,9 @@ final class AppModel: ObservableObject {
             recordPending = true
             recordToken += 1
             let token = recordToken
+            Sounds.play("Pop")
+            HUD.show("Recording", symbol: "record.circle", isError: true)
+            CaptureEngine.trace("record: start feedback shown")
             Task {
                 if !running { await start() }
                 guard recordPending, token == recordToken else {     // cancelled or superseded while starting
@@ -207,8 +220,7 @@ final class AppModel: ObservableObject {
                 engine.startRecording()
                 recordingSeconds = 0
                 recordPending = false
-                if settings.playSound { NSSound(named: "Morse")?.play() }
-                HUD.show("Recording", symbol: "record.circle", isError: true)
+                CaptureEngine.trace("record: recording started")
                 onStatusChange?()
             }
         }
@@ -216,10 +228,10 @@ final class AppModel: ObservableObject {
 
     func takeScreenshot() {
         guard hasPermission else { HUD.show("Screen Recording access needed", symbol: "exclamationmark.triangle", isError: true); return }
+        Sounds.play("Purr")
         Task {
             do {
                 let url = try await engine.screenshot()
-                if settings.playSound { NSSound(named: "Tink")?.play() }
                 HUD.show("Screenshot saved", symbol: "camera")
                 Library.shared.refresh()
                 _ = url
@@ -266,9 +278,11 @@ final class AppModel: ObservableObject {
                 }
                 sharing[clip.url] = nil
                 Library.shared.setLink(clip.url, link)
+                ShareHistory.shared.add(link, for: clip)
+                justShared = clip.url
                 copyText(link)
-                if settings.playSound { NSSound(named: "Glass")?.play() }
-                HUD.show("Link copied — paste it anywhere", symbol: "link")
+                Sounds.play("Glass")
+                HUD.show("Link copied · \(link.replacingOccurrences(of: "https://", with: ""))", symbol: "link")
             } catch {
                 sharing[clip.url] = nil
                 HUD.show(error.localizedDescription, symbol: "exclamationmark.triangle", isError: true)

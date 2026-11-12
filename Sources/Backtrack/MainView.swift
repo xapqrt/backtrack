@@ -18,6 +18,8 @@ struct MainView: View {
                 Theme.bg
                 if model.showingSettings {
                     SettingsView(onHotkeysChanged: onHotkeysChanged)
+                } else if model.showingShared {
+                    SharedLinksPage()
                 } else if !model.hasPermission {
                     PermissionPane()
                 } else if let url = model.selectedClip, let clip = library.clips.first(where: { $0.url == url }) {
@@ -43,6 +45,7 @@ struct MainView: View {
 struct Sidebar: View {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject var library: Library
+    @ObservedObject private var history = ShareHistory.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -51,31 +54,46 @@ struct Sidebar: View {
             Theme.label("Library").padding(.horizontal, 22).padding(.bottom, 6)
             ForEach(LibraryPage.allCases) { p in
                 NavRow(page: p, count: library.clips.filter { p.includes($0) }.count,
-                       selected: model.page == p && model.selectedClip == nil && !model.showingSettings) {
+                       selected: model.page == p && model.selectedClip == nil && !model.showingSettings && !model.showingShared) {
                     model.page = p
                     model.selectedClip = nil
                     model.showingSettings = false
+                    model.showingShared = false
                 }
             }
 
+            Theme.label("Sharing").padding(.horizontal, 22).padding(.top, 16).padding(.bottom, 6)
+            SidebarRow(symbol: "link", title: "Shared links", count: history.items.count,
+                       selected: model.showingShared && !model.showingSettings) {
+                model.showingShared = true; model.showingSettings = false; model.selectedClip = nil
+            }
+
             Spacer()
-            SettingsRow(selected: model.showingSettings) { model.showingSettings.toggle() }
+            SidebarRow(symbol: "gearshape", title: "Settings", selected: model.showingSettings) {
+                model.showingSettings.toggle()
+            }
             CapturePanel().padding(12).padding(.top, 2)
         }
     }
 }
 
-struct SettingsRow: View {
+struct SidebarRow: View {
+    let symbol: String
+    let title: String
+    var count: Int = 0
     let selected: Bool
     let action: () -> Void
     @Local private var hover = false
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
-                Image(systemName: "gearshape").font(.system(size: 13)).foregroundStyle(selected ? Theme.text : Theme.sub).frame(width: 18)
-                Text("Settings").font(.system(size: 13, weight: selected ? .semibold : .regular))
+                Image(systemName: symbol).font(.system(size: 13)).foregroundStyle(selected ? Theme.text : Theme.sub).frame(width: 18)
+                Text(title).font(.system(size: 13, weight: selected ? .semibold : .regular))
                     .foregroundStyle(selected ? Theme.text : Theme.sub)
                 Spacer()
+                if count > 0 {
+                    Text("\(count)").font(.system(size: 11.5, weight: .medium, design: .rounded)).foregroundStyle(Theme.faint)
+                }
             }
             .padding(.horizontal, 10).frame(height: 32)
             .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -85,6 +103,88 @@ struct SettingsRow: View {
         .buttonStyle(.plain)
         .padding(.horizontal, 12)
         .onHover { hover = $0 }
+    }
+}
+
+/// Every link ever made — survives renames and deleted clips.
+struct SharedLinksPage: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var history = ShareHistory.shared
+    @EnvironmentObject var library: Library
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Shared links").font(.system(size: 26, weight: .semibold)).foregroundStyle(Theme.text)
+                Text(history.items.isEmpty ? "Nothing shared yet" : "\(history.items.count) links · kept even if you delete the clip")
+                    .font(.system(size: 12.5)).foregroundStyle(Theme.faint)
+            }
+            .padding(.horizontal, 36).padding(.top, 44).padding(.bottom, 24)
+
+            if history.items.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "link").font(.system(size: 32, weight: .ultraLight)).foregroundStyle(Theme.faint)
+                    Text("No links yet").font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.sub)
+                    Text("Open a clip and press Share — the link shows up here for good.")
+                        .font(.system(size: 12.5)).foregroundStyle(Theme.faint)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity).padding(.bottom, 60)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(history.items) { item in LinkRow(item: item) }
+                    }
+                    .padding(.horizontal, 36).padding(.bottom, 40)
+                }
+            }
+        }
+    }
+}
+
+struct LinkRow: View {
+    let item: SharedLink
+    @EnvironmentObject var model: AppModel
+    @EnvironmentObject var library: Library
+    @Local private var hover = false
+    @Local private var copied = false
+    @Local private var thumb: NSImage? = nil
+
+    var local: Clip? { library.clips.first { $0.url.lastPathComponent == item.fileName } }
+
+    var body: some View {
+        HStack(spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Theme.surface)
+                if let thumb { Image(nsImage: thumb).resizable().aspectRatio(contentMode: .fill) }
+                else { Image(systemName: item.isImage ? "photo" : "film").foregroundStyle(Theme.faint) }
+            }
+            .frame(width: 96, height: 54)
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.link).font(Theme.mono(12.5, .medium)).foregroundStyle(Theme.text).lineLimit(1).textSelection(.enabled)
+                Text("\((item.fileName as NSString).deletingPathExtension) · \(item.date.formatted(.relative(presentation: .named)))\(local == nil ? " · file deleted" : "")")
+                    .font(.system(size: 11.5)).foregroundStyle(Theme.faint).lineLimit(1)
+            }
+            Spacer(minLength: 12)
+            Button(copied ? "Copied" : "Copy") { model.copyText(item.link); copied = true }
+                .buttonStyle(PrimaryButtonStyle())
+            CircleButton(symbol: "safari", help: "Open in browser", tint: Theme.sub) {
+                if let u = URL(string: item.link) { NSWorkspace.shared.open(u) }
+            }
+            if let local {
+                CircleButton(symbol: "arrow.right.circle", help: "Open the clip", tint: Theme.sub) {
+                    model.showingShared = false; model.selectedClip = local.url
+                }
+            }
+            CircleButton(symbol: "xmark", help: "Remove from this list (the link keeps working)", tint: Theme.faint) {
+                ShareHistory.shared.remove(item)
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(hover ? 0.06 : 0.035)))
+        .onHover { hover = $0 }
+        .onAppear { if let local { Library.shared.thumbnail(for: local.url) { thumb = $0 } } }
     }
 }
 
@@ -446,21 +546,91 @@ struct DetailHeader: View {
 struct ShareButton: View {
     let clip: Clip
     @EnvironmentObject var model: AppModel
+    @Local private var showLink = false
+
     var body: some View {
-        Button { model.share(clip) } label: {
-            HStack(spacing: 7) {
-                if let p = model.sharing[clip.url] {
+        Group {
+            if let p = model.sharing[clip.url] {
+                HStack(spacing: 7) {
                     Ring(progress: p, size: 13)
                     Text(p < 0.4 && !clip.isImage ? "Preparing…" : "Uploading \(Int(p * 100))%")
-                } else {
-                    Image(systemName: clip.link != nil ? "link" : "arrow.up.forward").font(.system(size: 11.5, weight: .semibold))
-                    Text(clip.link != nil ? "Copy link" : "Share")
                 }
+                .font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.sub)
+                .padding(.horizontal, 14).frame(height: 32)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.06)))
+            } else if let link = clip.link {
+                // The link stays visible on the clip — click to copy, open, or re-upload.
+                Button { showLink = true } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "link").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.trim)
+                        Text(shortLink(link)).font(Theme.mono(11.5, .medium)).foregroundStyle(Theme.text).lineLimit(1)
+                    }
+                    .padding(.horizontal, 12).frame(height: 32)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.08)))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.trim.opacity(0.35)))
+                }
+                .buttonStyle(PressStyle())
+                .help("Share link — click for options")
+                .popover(isPresented: $showLink, arrowEdge: .bottom) { LinkCard(link: link, clip: clip, close: { showLink = false }) }
+            } else {
+                Button { model.share(clip) } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "arrow.up.forward").font(.system(size: 11.5, weight: .semibold))
+                        Text("Share")
+                    }
+                }
+                .buttonStyle(PrimaryButtonStyle())
+                .help("Upload and get a link you can paste anywhere")
             }
         }
-        .buttonStyle(PrimaryButtonStyle())
-        .disabled(model.sharing[clip.url] != nil)
-        .help(clip.link ?? "Upload and copy a link you can paste anywhere")
+        .onChange(of: model.justShared) { _, url in
+            if url == clip.url { showLink = true; model.justShared = nil }
+        }
+    }
+}
+
+func shortLink(_ link: String) -> String {
+    link.replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "files.catbox.moe/", with: "catbox.moe/")
+}
+
+/// The link, big and copyable, with the useful actions next to it.
+struct LinkCard: View {
+    let link: String
+    var clip: Clip? = nil
+    var close: () -> Void = {}
+    @EnvironmentObject var model: AppModel
+    @Local private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.live)
+                Text("Share link").font(.system(size: 13, weight: .semibold))
+                Spacer()
+            }
+            Text(link)
+                .font(Theme.mono(12, .medium)).foregroundStyle(Theme.text)
+                .textSelection(.enabled)
+                .padding(.horizontal, 10).padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.white.opacity(0.06)))
+            HStack(spacing: 8) {
+                Button(copied ? "Copied" : "Copy link") {
+                    model.copyText(link); copied = true
+                }.buttonStyle(PrimaryButtonStyle())
+                Button("Open") { if let u = URL(string: link) { NSWorkspace.shared.open(u) } }
+                    .buttonStyle(GhostButtonStyle())
+                Spacer()
+                if let clip {
+                    Button("Upload again") { close(); model.share(clip, force: true) }
+                        .buttonStyle(GhostButtonStyle(fg: Theme.sub))
+                }
+            }
+            Text("Always saved under Shared links in the sidebar, even if you delete the clip.")
+                .font(.system(size: 11)).foregroundStyle(Theme.faint)
+        }
+        .padding(16).frame(width: 380)
+        .preferredColorScheme(.dark)
     }
 }
 

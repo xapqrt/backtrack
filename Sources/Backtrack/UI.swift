@@ -187,62 +187,116 @@ struct Ring: View {
     }
 }
 
+// MARK: sounds — loaded once at launch so a hotkey's feedback is instant
+
+@MainActor
+enum Sounds {
+    private static var cache: [String: NSSound] = [:]
+    static func preload() {
+        for n in ["Tink", "Pop", "Bottle", "Glass", "Purr"] { _ = sound(n) }
+        // One silent play spins up the audio output now instead of on the first hotkey.
+        if let s = NSSound(named: "Tink") { s.volume = 0; s.play() }
+    }
+    private static func sound(_ name: String) -> NSSound? {
+        if let s = cache[name] { return s }
+        let s = NSSound(named: name)
+        s?.volume = 0.6
+        cache[name] = s
+        return s
+    }
+    static func play(_ name: String) {
+        guard AppSettings.shared.playSound, let s = sound(name) else { return }
+        if s.isPlaying { s.stop() }
+        s.play()
+    }
+}
+
 // MARK: HUD toast — visible over fullscreen games, never steals focus, excluded from capture
 
 @MainActor
 enum HUD {
     private static var panel: NSPanel?
+    private static var icon = NSImageView()
+    private static var label = NSTextField(labelWithString: "")
     private static var hideWork: DispatchWorkItem?
 
-    static func show(_ text: String, symbol: String, isError: Bool = false) {
-        let view = HStack(spacing: 10) {
-            Image(systemName: symbol)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(isError ? Theme.rec : Theme.text)
-            Text(text).font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.text)
-        }
-        .padding(.horizontal, 16).frame(height: 40)
-        .background(Material(material: .hudWindow, blending: .behindWindow))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.08)))
-        .fixedSize()
-        .preferredColorScheme(.dark)
+    /// Build the panel once at launch; every later toast just swaps text (≈1 ms, no layout pass).
+    static func warmUp() {
+        let p = makePanel()
+        // Put it on screen once, invisibly, so the window server has its backing ready.
+        p.alphaValue = 0
+        p.setFrame(NSRect(x: -400, y: -400, width: 200, height: 40), display: true)
+        p.orderFrontRegardless()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { if p.alphaValue < 0.01 { p.orderOut(nil) } }
+    }
 
-        let host = NSHostingView(rootView: view)
-        let size = host.fittingSize
-        let p: NSPanel = panel ?? {
-            let p = NSPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
-            p.isOpaque = false
-            p.backgroundColor = .clear
-            p.hasShadow = true
-            p.level = .screenSaver
-            p.ignoresMouseEvents = true
-            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-            panel = p
-            return p
-        }()
-        p.contentView = host
+    private static func makePanel() -> NSPanel {
+        if let panel { return panel }
+        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 200, height: 40),
+                        styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.level = .screenSaver
+        p.ignoresMouseEvents = true
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        p.appearance = NSAppearance(named: .darkAqua)
+
+        let bg = NSVisualEffectView()
+        bg.material = .hudWindow
+        bg.blendingMode = .behindWindow
+        bg.state = .active
+        bg.wantsLayer = true
+        bg.layer?.cornerRadius = 12
+        bg.layer?.cornerCurve = .continuous
+        bg.layer?.masksToBounds = true
+        bg.layer?.borderWidth = 1
+        bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.08).cgColor
+
+        label.font = .systemFont(ofSize: 13, weight: .medium)
+        label.textColor = NSColor(Theme.text)
+        label.lineBreakMode = .byTruncatingMiddle
+        icon.symbolConfiguration = .init(pointSize: 13, weight: .semibold)
+
+        let stack = NSStackView(views: [icon, label])
+        stack.orientation = .horizontal
+        stack.spacing = 10
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        bg.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: bg.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: bg.trailingAnchor),
+            stack.centerYAnchor.constraint(equalTo: bg.centerYAnchor),
+        ])
+        p.contentView = bg
+        panel = p
+        return p
+    }
+
+    static func show(_ text: String, symbol: String, isError: Bool = false) {
+        let p = makePanel()
+        label.stringValue = text
+        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        icon.contentTintColor = isError ? NSColor(Theme.rec) : NSColor(Theme.text)
+        let width = min(560, ceil(label.intrinsicContentSize.width) + 16 + 10 + 18 + 16)
+
         let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main
         guard let f = screen?.visibleFrame else { return }
-        let target = NSRect(x: f.midX - size.width / 2, y: f.maxY - size.height - 18, width: size.width, height: size.height)
-        let wasVisible = p.isVisible && p.alphaValue > 0.5
-        p.setFrame(wasVisible ? target : target.offsetBy(dx: 0, dy: 8), display: true)
+        p.setFrame(NSRect(x: f.midX - width / 2, y: f.maxY - 40 - 18, width: width, height: 40), display: true)
+        // Hotkey feedback appears instantly — no entrance animation on keyboard-triggered UI.
+        p.alphaValue = 1
         p.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.2
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
-            p.animator().alphaValue = 1
-            p.animator().setFrame(target, display: true)
-        }
+
         hideWork?.cancel()
         let w = DispatchWorkItem {
             NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.15
+                ctx.duration = 0.18
                 p.animator().alphaValue = 0
             }, completionHandler: { if p.alphaValue < 0.01 { p.orderOut(nil) } })
         }
         hideWork = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: w)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (text.count > 30 ? 3.0 : 1.8), execute: w)
     }
 }
 

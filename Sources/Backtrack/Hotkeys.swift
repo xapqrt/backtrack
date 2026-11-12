@@ -15,6 +15,7 @@ final class HotkeyCenter {
             GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                               nil, MemoryLayout<EventHotKeyID>.size, nil, &hk)
             let id = hk.id
+            CaptureEngine.trace("carbon: hotkey \(id) pressed")
             DispatchQueue.main.async { HotkeyCenter.shared.handlers[id]?() }
             return noErr
         }, 1, &spec, nil, nil)

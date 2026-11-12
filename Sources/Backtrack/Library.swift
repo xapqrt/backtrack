@@ -73,7 +73,8 @@ final class Library: ObservableObject {
                 for u in urls where exts.contains(u.pathExtension.lowercased()) {
                     guard let v = try? u.resourceValues(forKeys: Set(keys)) else { continue }
                     list.append(Clip(url: u, date: v.creationDate ?? .distantPast, size: Int64(v.fileSize ?? 0),
-                                     favorite: v.tagNames?.contains(Self.favoriteTag) ?? false, link: Self.readLink(u)))
+                                     favorite: v.tagNames?.contains(Self.favoriteTag) ?? false,
+                                     link: Self.readLink(u) ?? ShareHistory.shared.link(forFileName: u.lastPathComponent)))
                 }
             }
             list.sort { $0.date > $1.date }

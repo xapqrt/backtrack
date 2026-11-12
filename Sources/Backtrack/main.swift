@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var mainWindow: NSWindow?
     private var settingsWindow: NSWindow?
     private let statsMeter = ProcessMeter()
+    private var appActivity: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ note: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
@@ -19,6 +20,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         model.onStatusChange = { [weak self] in self?.updateStatusIcon() }
 
         registerHotkeys()
+        Sounds.preload()
+        HUD.warmUp()
+        // Never let App Nap throttle us: a napped menu-bar app can take seconds to react to a hotkey.
+        appActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical], reason: "Global hotkeys must respond instantly")
         NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(handleURL(_:reply:)),
                                                      forEventClass: AEEventClass(kInternetEventClass),
                                                      andEventID: AEEventID(kAEGetURL))

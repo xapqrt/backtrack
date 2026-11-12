@@ -106,3 +106,50 @@ private final class UploadProgress: NSObject, URLSessionTaskDelegate {
         onProgress(Float(totalBytesSent) / Float(totalBytesExpectedToSend))
     }
 }
+
+// MARK: share history — every link ever made, kept even if the clip is renamed or deleted
+
+struct SharedLink: Codable, Identifiable, Equatable {
+    var id: String { link }
+    let link: String
+    let fileName: String
+    let date: Date
+    let size: Int64
+    let isImage: Bool
+}
+
+final class ShareHistory: ObservableObject {
+    static let shared = ShareHistory()
+    @Published private(set) var items: [SharedLink] = []
+
+    private let file: URL = {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Backtrack", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("shared-links.json")
+    }()
+
+    private init() {
+        if let d = try? Data(contentsOf: file), let list = try? JSONDecoder().decode([SharedLink].self, from: d) { items = list }
+    }
+
+    func add(_ link: String, for clip: Clip, uploadedSize: Int64? = nil) {
+        items.removeAll { $0.link == link }
+        items.insert(SharedLink(link: link, fileName: clip.url.lastPathComponent, date: Date(),
+                                size: uploadedSize ?? clip.size, isImage: clip.isImage), at: 0)
+        save()
+    }
+
+    func remove(_ item: SharedLink) {
+        items.removeAll { $0 == item }
+        save()
+    }
+
+    /// Newest link made from a file with this name (fallback when the file's own tag is missing).
+    func link(forFileName name: String) -> String? { items.first { $0.fileName == name }?.link }
+
+    private func save() {
+        guard let d = try? JSONEncoder().encode(items) else { return }
+        try? d.write(to: file, options: .atomic)
+    }
+}

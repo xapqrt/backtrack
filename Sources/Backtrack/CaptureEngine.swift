@@ -76,11 +76,16 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         try await t.value
     }
 
+    static let t0Wall = Date()
+    static func trace(_ m: String) { if debug { NSLog("BTTRACE %.3f %@", Date().timeIntervalSince(t0Wall), m) } }
+
     @MainActor
     private func performStart() async throws {
+        Self.trace("start: begin")
         let s = AppSettings.shared
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
         let (filter, isWindow) = try Self.makeFilter(content, s)
+        Self.trace("start: content+filter")
 
         // Native pixel size of the source, optionally scaled down to a height cap.
         let scale = CGFloat(filter.pointPixelScale)
@@ -116,6 +121,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         let session = try Self.makeEncoder(width: width, height: height, fps: s.fps,
                                            codec: s.codec, bitrate: s.bitrateMbps * 1_000_000)
         let onDisk = s.bufferStorage == .disk
+        Self.trace("start: encoder created")
 
         let stream = SCStream(filter: filter, configuration: cfg, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQ)
@@ -141,6 +147,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         }
 
         try await stream.startCapture()
+        Self.trace("start: capture started")
         self.stream = stream
         outputSize = CGSize(width: width, height: height)
         isRunning = true
@@ -157,11 +164,11 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         if !keepWanted { wantRunning = false }
         guard isRunning else { return }
         isRunning = false
-        if Self.debug { NSLog("BTDEBUG stop: finishing recording") }
+        Self.trace("stop: begin")
         await finishRecording()
-        if Self.debug { NSLog("BTDEBUG stop: stopping capture") }
+        Self.trace("stop: recording finished")
         try? await stream?.stopCapture()
-        if Self.debug { NSLog("BTDEBUG stop: capture stopped") }
+        Self.trace("stop: capture stopped")
         stream = nil
         videoQ.sync {
             fillTimer?.cancel(); fillTimer = nil
