@@ -243,13 +243,24 @@ enum Exporter {
             g.addTask { await pump(vIn, vFeed) { t in DispatchQueue.main.async { progress(Float(min(1, t / total))) } } }
             if let aIn, let aFeed { g.addTask { await pump(aIn, aFeed) { _ in } } }
         }
-        if let e = vFeed.error ?? aFeed?.error { writer.cancelWriting(); throw e }
+        if let e = vFeed.error ?? aFeed?.error {
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: dest)
+            throw e
+        }
         writer.endSession(atSourceTime: end)
 
         await writer.finishWriting()
         guard writer.status == .completed else {
             try? FileManager.default.removeItem(at: dest)
             throw BTError.writer(writer.error?.localizedDescription ?? "export failed")
+        }
+        // Never hand back a short file that claims to be complete: check the real video length.
+        let outAsset = AVURLAsset(url: dest)
+        if let vt = try? await outAsset.loadTracks(withMediaType: .video).first,
+           let tr = try? await vt.load(.timeRange), tr.duration.seconds < total - 0.5 {
+            try? FileManager.default.removeItem(at: dest)
+            throw BTError.writer(String(format: "Export stopped early (%.0fs of %.0fs) — nothing was saved, try again", tr.duration.seconds, total))
         }
         DispatchQueue.main.async { progress(1) }
     }
@@ -289,37 +300,62 @@ final class RangeFeeder {
         halfFrame = CMTime(seconds: 0.5 / max(fps, 1), preferredTimescale: 60_000)
     }
 
+    /// Source time just past the last sample handed out in the current range (resume point).
+    private var resumeAt: CMTime?
+    private var retries = 0
+
+    private func open(_ range: CMTimeRange, from start: CMTime) throws {
+        let r = try AVAssetReader(asset: asset)
+        r.timeRange = CMTimeRange(start: start, end: range.end)
+        let o = AVAssetReaderTrackOutput(track: track, outputSettings: isVideo
+            ? [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
+            : [AVFormatIDKey: kAudioFormatLinearPCM])
+        o.alwaysCopiesSampleData = false
+        r.add(o)
+        guard r.startReading() else { throw r.error ?? BTError.writer("could not read the clip") }
+        reader = r; out = o
+    }
+
     func next() -> CMSampleBuffer? {
         while true {
             if out == nil {
                 if idx >= 0 { offset = offset + ranges[idx].duration }
                 idx += 1
                 guard idx < ranges.count else { return nil }
-                do {
-                    let r = try AVAssetReader(asset: asset)
-                    r.timeRange = ranges[idx]
-                    let o = AVAssetReaderTrackOutput(track: track, outputSettings: isVideo
-                        ? [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
-                        : [AVFormatIDKey: kAudioFormatLinearPCM])
-                    o.alwaysCopiesSampleData = false
-                    r.add(o)
-                    guard r.startReading() else { throw r.error ?? BTError.writer("read") }
-                    reader = r; out = o
-                } catch { self.error = error; return nil }
+                resumeAt = nil
+                do { try open(ranges[idx], from: ranges[idx].start) } catch { self.error = error; return nil }
             }
             guard let sb = out?.copyNextSampleBuffer() else {
+                // nil means "range done" ONLY if the reader completed. A failed reader used to be
+                // mistaken for the end — that silently truncated a 15-min export at 10:17.
+                if let r = reader, r.status == .failed || r.status == .unknown || r.status == .reading {
+                    let why = r.error?.localizedDescription ?? "decoder stopped"
+                    NSLog("Backtrack export: reader stopped early (%@) — resuming", why)
+                    r.cancelReading()
+                    retries += 1
+                    guard retries <= 4, let at = resumeAt ?? Optional(ranges[idx].start), at < ranges[idx].end else {
+                        error = BTError.writer("Couldn't read the whole clip (\(why))")
+                        return nil
+                    }
+                    do { try open(ranges[idx], from: at) } catch { self.error = error; return nil }
+                    continue
+                }
                 reader?.cancelReading(); reader = nil; out = nil
                 continue
             }
             let range = ranges[idx]
             let p = ptsOf(sb)
+            let d = CMSampleBufferGetDuration(sb)
             if isVideo {
                 guard p >= range.start - halfFrame, p < range.end - halfFrame else { continue }
+                if let at = resumeAt, p < at - halfFrame { continue }      // already written before a resume
+                resumeAt = p + (d.isValid && d > .zero ? d : halfFrame + halfFrame)
                 return retime(sb, to: max(.zero, p - range.start) + offset)
             } else {
                 let t = p - range.start + offset
                 guard t >= lastEnd - CMTime(value: 1, timescale: 1000) else { continue }   // never overlap
-                lastEnd = t + CMSampleBufferGetDuration(sb)
+                lastEnd = t + d
+                resumeAt = p + d
                 return retime(sb, to: t)
             }
         }
