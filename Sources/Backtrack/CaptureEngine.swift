@@ -185,6 +185,18 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         if was { try? await start() }
     }
 
+    /// Settings that apply to a running stream without restarting it (no gap in the buffer).
+    func updateLive(bitrateMbps: Int, replaySeconds: Int) {
+        let bps = bitrateMbps * 1_000_000
+        videoQ.async {
+            guard let session = self.session else { return }
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFTypeRef)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits,
+                                 value: [Double(bps) * 1.5 / 8, 1.0] as CFArray)
+        }
+        sinkQ.async { self.replay.setSeconds(Double(replaySeconds)) }
+    }
+
     // MARK: source
 
     static func makeFilter(_ content: SCShareableContent, _ s: AppSettings) throws -> (SCContentFilter, Bool) {

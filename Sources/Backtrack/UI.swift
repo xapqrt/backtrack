@@ -129,6 +129,36 @@ struct KeyHint: View {
     }
 }
 
+/// Hosting view that takes the very first click even when Backtrack isn't the active app, so a
+/// control never "eats" a click just to activate the window.
+final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+/// Inline segmented choice: every option visible, one click, no popup menu to lose a selection in.
+struct Segmented<T: Hashable>: View {
+    @Binding var selection: T
+    let options: [(T, String)]
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(Array(options.enumerated()), id: \.offset) { _, opt in
+                let on = selection == opt.0
+                Button { selection = opt.0 } label: {
+                    Text(opt.1)
+                        .font(.system(size: 12, weight: on ? .semibold : .medium))
+                        .foregroundStyle(on ? Color.black : Theme.sub)
+                        .padding(.horizontal, 11).frame(height: 26)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(on ? Theme.text : Color.clear))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PressStyle())
+            }
+        }
+        .padding(2)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.06)))
+    }
+}
+
 /// Native translucent material (sidebar, HUD).
 struct Material: NSViewRepresentable {
     var material: NSVisualEffectView.Material = .sidebar

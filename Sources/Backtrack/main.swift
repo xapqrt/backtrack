@@ -150,7 +150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             w.isReleasedWhenClosed = false
             w.minSize = NSSize(width: 1000, height: 660)
             w.backgroundColor = NSColor(Theme.bg)
-            w.contentView = NSHostingView(rootView: MainView(onHotkeysChanged: { [weak self] in self?.registerHotkeys() })
+            w.contentView = FirstMouseHostingView(rootView: MainView(onHotkeysChanged: { [weak self] in self?.registerHotkeys() })
                 .environmentObject(model).environmentObject(Library.shared).environmentObject(AppSettings.shared))
             w.delegate = self
             w.center()

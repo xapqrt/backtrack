@@ -135,6 +135,8 @@ final class ReplayRing {
         }
     }
 
+    func setSeconds(_ s: Double) { seconds = s; trim() }
+
     var bufferedSeconds: Double {
         guard let f = video.first, let l = video.last else { return 0 }
         return (l.pts - f.pts).seconds

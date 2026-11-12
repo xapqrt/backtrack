@@ -36,12 +36,12 @@ struct SettingsView: View {
         .background(Theme.bg)
         .preferredColorScheme(.dark)
         .onChange(of: s.replayEnabled) { scheduleApply() }
-        .onChange(of: s.replaySeconds) { scheduleApply() }
+        .onChange(of: s.replaySeconds) { applyLive() }
         .onChange(of: s.bufferStorage) { scheduleApply() }
         .onChange(of: s.resolution) { scheduleApply() }
         .onChange(of: s.fps) { scheduleApply() }
         .onChange(of: s.codec) { scheduleApply() }
-        .onChange(of: s.bitrateMbps) { scheduleApply() }
+        .onChange(of: s.bitrateMbps) { applyLive() }
         .onChange(of: s.captureCursor) { scheduleApply() }
         .onChange(of: s.captureAudio) { scheduleApply() }
     }
@@ -61,13 +61,11 @@ struct SettingsView: View {
     var replay: some View {
         Section {
             Toggle("Instant replay", isOn: $s.replayEnabled)
-            Picker("Keep the last", selection: $s.replaySeconds) {
-                Text("30 seconds").tag(30); Text("1 minute").tag(60); Text("2 minutes").tag(120)
-                Text("5 minutes").tag(300); Text("10 minutes").tag(600)
+            LabeledContent("Keep the last") {
+                Segmented(selection: $s.replaySeconds, options: [(30, "30s"), (60, "1m"), (120, "2m"), (300, "5m"), (600, "10m")])
             }
-            Picker("Buffer stored", selection: $s.bufferStorage) {
-                Text("On disk — lowest RAM").tag(BufferStorage.disk)
-                Text("In memory — no SSD writes").tag(BufferStorage.memory)
+            LabeledContent("Buffer stored") {
+                Segmented(selection: $s.bufferStorage, options: [(.disk, "On disk"), (.memory, "In memory")])
             }
         } header: {
             Text("Instant replay")
@@ -79,24 +77,22 @@ struct SettingsView: View {
 
     var video: some View {
         Section {
-            Picker("Resolution", selection: $s.resolution) {
-                ForEach(CaptureResolution.allCases) { Text($0.label).tag($0) }
+            LabeledContent("Resolution") {
+                Segmented(selection: $s.resolution, options: CaptureResolution.allCases.map { ($0, $0.label) })
             }
-            Picker("Frame rate", selection: $s.fps) {
-                Text("30 fps").tag(30); Text("60 fps").tag(60); Text("120 fps").tag(120)
+            LabeledContent("Frame rate") {
+                Segmented(selection: $s.fps, options: [(30, "30"), (60, "60"), (120, "120")])
             }
-            Picker("Encoder", selection: $s.codec) {
-                Text("HEVC — best quality per MB").tag(Codec.hevc)
-                Text("H.264 — plays everywhere").tag(Codec.h264)
+            LabeledContent("Encoder") {
+                Segmented(selection: $s.codec, options: [(.hevc, "HEVC"), (.h264, "H.264")])
             }
-            Picker("Quality", selection: $s.bitrateMbps) {
-                Text("Low · 10 Mbps").tag(10); Text("Standard · 20 Mbps").tag(20)
-                Text("High · 35 Mbps").tag(35); Text("Max · 50 Mbps").tag(50)
+            LabeledContent("Quality") {
+                Segmented(selection: $s.bitrateMbps, options: [(10, "Low"), (20, "Standard"), (35, "High"), (50, "Max")])
             }
         } header: {
             Text("Video")
         } footer: {
-            Text("Encoded on the Media Engine, not the CPU, at a constant frame rate.")
+            Text("\(s.bitrateMbps) Mbps \(s.codec.label) at a constant \(s.fps) fps, encoded on the Media Engine — not the CPU. HEVC gives better quality per MB; H.264 plays everywhere. Quality changes apply instantly; the others restart capture for about a second.")
         }
     }
 
@@ -104,24 +100,24 @@ struct SettingsView: View {
         Section("Capture") {
             Toggle("Record sound", isOn: $s.captureAudio)
             Toggle("Show cursor in videos", isOn: $s.captureCursor)
-            Picker("Screenshot format", selection: $s.shotFormat) {
-                Text("PNG — lossless").tag(ShotFormat.png)
-                Text("JPEG — smaller").tag(ShotFormat.jpeg)
+            LabeledContent("Screenshot format") {
+                Segmented(selection: $s.shotFormat, options: [(.png, "PNG"), (.jpeg, "JPEG")])
             }
         }
     }
 
     var sharing: some View {
         Section {
-            Picker("Share links", selection: $s.shareMode) {
-                Text("Permanent · up to 200 MB").tag(ShareMode.permanent)
-                Text("Expire after 72 h · up to 1 GB").tag(ShareMode.temporary)
+            LabeledContent("Share links") {
+                Segmented(selection: $s.shareMode, options: [(.permanent, "Permanent"), (.temporary, "72 hours")])
             }
             Toggle("Ask before uploading", isOn: $s.confirmUploads)
         } header: {
             Text("Sharing")
         } footer: {
-            Text("Free, no account: files go to catbox.moe. Anyone with the link can view it. Videos are converted to H.264 so they play inline in Discord and browsers.")
+            Text(s.shareMode == .permanent
+                 ? "Free, no account: catbox.moe, up to 200 MB per file. Anyone with the link can view it, and links can't be deleted. Videos are converted to H.264 so they play inline in Discord."
+                 : "litterbox.catbox.moe, up to 1 GB, deleted after 72 hours. Note: blocked on some networks — if uploads fail, switch to Permanent.")
         }
     }
 
@@ -141,6 +137,10 @@ struct SettingsView: View {
                     catch { loginItem = SMAppService.mainApp.status == .enabled }
                 }
         }
+    }
+
+    private func applyLive() {
+        CaptureEngine.shared.updateLive(bitrateMbps: s.bitrateMbps, replaySeconds: s.replaySeconds)
     }
 
     /// Capture changes restart the stream; debounce so a burst of edits restarts once.

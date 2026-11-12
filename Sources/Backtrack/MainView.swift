@@ -18,7 +18,6 @@ struct MainView: View {
                 Theme.bg
                 if model.showingSettings {
                     SettingsView(onHotkeysChanged: onHotkeysChanged)
-                        .transition(.opacity)
                 } else if !model.hasPermission {
                     PermissionPane()
                 } else if let url = model.selectedClip, let clip = library.clips.first(where: { $0.url == url }) {
@@ -26,14 +25,10 @@ struct MainView: View {
                         if clip.isImage { ImageViewer(clip: clip) } else { EditorView(clip: clip) }
                     }
                     .id(clip.url)
-                    .transition(.opacity)
                 } else {
                     Gallery()
-                        .transition(.opacity)
                 }
             }
-            .animation(Theme.ease, value: model.selectedClip)
-            .animation(Theme.ease, value: model.showingSettings)
         }
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
@@ -325,7 +320,6 @@ struct ClipCard: View {
                     }
                 }
                 .padding(9)
-                .animation(Theme.ease, value: hover)
             }
             .contentShape(Rectangle())
             .onTapGesture { model.selectedClip = clip.url }
