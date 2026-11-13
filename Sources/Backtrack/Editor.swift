@@ -2,23 +2,25 @@ import AppKit
 import AVKit
 import SwiftUI
 
-/// A removed section in the middle of a clip.
-struct Cut: Identifiable, Equatable {
-    var id = UUID()
-    var start: Double
-    var end: Double
+/// One piece of the clip between two split points.
+struct Part: Equatable {
+    let start: Double
+    let end: Double
+    let removed: Bool
     var length: Double { end - start }
 }
 
-/// The whole edit, as one value so undo/redo is a simple stack of snapshots.
+/// The whole edit as one value, so undo/redo is a stack of snapshots.
+/// `removed` holds the start time of every deleted part (parts are identified by where they start).
 struct EditState: Equatable {
     var trimIn: Double
     var trimOut: Double
-    var cuts: [Cut]
+    var splits: [Double]
+    var removed: Set<Double>
 }
 
-/// Editing model: trim the ends with handles, remove middle sections by selecting them.
-/// A plain click only ever moves the playhead — nothing is edited by accident.
+/// Simple editing: trim the ends with handles, Split at the playhead, select a part, Delete it.
+/// Clicking or dragging on the strip only ever moves the playhead.
 @MainActor
 final class EditorModel: ObservableObject {
     let url: URL
@@ -26,20 +28,19 @@ final class EditorModel: ObservableObject {
     @Published var duration: Double = 0
     @Published var current: Double = 0
     @Published var playing = false
-    @Published var state = EditState(trimIn: 0, trimOut: 0, cuts: [])
-    @Published var selection: ClosedRange<Double>?
+    @Published var state = EditState(trimIn: 0, trimOut: 0, splits: [], removed: [])
+    @Published var selected: Double?             // start time of the selected part
     @Published var thumbs: [(t: Double, img: NSImage)] = []
     @Published var exportProgress: Float?
     @Published var message: String?
-    @Published var zoom: Double = 1          // 1 = whole clip fits the timeline
-    @Published var viewStart: Double = 0     // left edge (seconds) when zoomed in
+    @Published var zoom: Double = 1
+    @Published var viewStart: Double = 0
     @Published private(set) var canUndo = false
     @Published private(set) var canRedo = false
     var fps: Double = 60
     private var undoStack: [EditState] = []
     private var redoStack: [EditState] = []
     private var dragOrigin: EditState?
-    /// Timeline gesture state (lives here so it survives view updates and can be unit-tested).
     var dragMode: TimelineView.Mode = .idle
     private var observer: Any?
     private var keyMonitor: Any?
@@ -66,22 +67,22 @@ final class EditorModel: ObservableObject {
         let asset = AVURLAsset(url: url)
         guard let d = try? await asset.load(.duration) else { return }
         duration = d.seconds
-        state = EditState(trimIn: 0, trimOut: duration, cuts: [])
+        state = EditState(trimIn: 0, trimOut: duration, splits: [], removed: [])
         if let track = try? await asset.loadTracks(withMediaType: .video).first,
            let r = try? await track.load(.nominalFrameRate), r > 0 { fps = Double(r) }
 
         let gen = AVAssetImageGenerator(asset: asset)
         gen.maximumSize = CGSize(width: 220, height: 124)
         gen.appliesPreferredTrackTransform = true
-        gen.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
-        gen.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+        gen.requestedTimeToleranceBefore = CMTime(seconds: 1, preferredTimescale: 600)
+        gen.requestedTimeToleranceAfter = CMTime(seconds: 1, preferredTimescale: 600)
         let n = max(12, min(60, Int(duration / 2)))
         let times = (0..<n).map { CMTime(seconds: duration * (Double($0) + 0.5) / Double(n), preferredTimescale: 600) }
         var out: [(Double, NSImage)] = []
         for await r in gen.images(for: times) {
             if let cg = try? r.image {
                 out.append((r.requestedTime.seconds, NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))))
-                if out.count % 8 == 0 { thumbs = out }   // fill in progressively
+                if out.count % 8 == 0 { thumbs = out }
             }
         }
         thumbs = out
@@ -89,23 +90,34 @@ final class EditorModel: ObservableObject {
 
     // MARK: derived
 
-    var minLen: Double { 2 / fps }
+    var minLen: Double { 3 / fps }
     var span: Double { max(0.001, duration / zoom) }
 
-    /// What survives the edit, in order.
+    /// Every part between split points, in order.
+    var parts: [Part] {
+        let b = [0] + state.splits.sorted() + [duration]
+        return zip(b, b.dropFirst()).map { Part(start: $0, end: $1, removed: state.removed.contains($0)) }
+    }
+
+    /// What survives: non-deleted parts, clipped to the trim.
     var kept: [ClosedRange<Double>] {
         var out: [ClosedRange<Double>] = []
-        var cursor = state.trimIn
-        for c in state.cuts.sorted(by: { $0.start < $1.start }) where c.end > state.trimIn && c.start < state.trimOut {
-            let s = max(c.start, state.trimIn), e = min(c.end, state.trimOut)
-            if s > cursor { out.append(cursor...s) }
-            cursor = max(cursor, e)
+        for p in parts where !p.removed {
+            let s = max(p.start, state.trimIn), e = min(p.end, state.trimOut)
+            guard e - s >= 0.5 / fps else { continue }
+            if let last = out.last, abs(last.upperBound - s) < 1e-6 { out[out.count - 1] = last.lowerBound...e }   // merge touching
+            else { out.append(s...e) }
         }
-        if state.trimOut > cursor { out.append(cursor...state.trimOut) }
-        return out.filter { $0.upperBound - $0.lowerBound >= 0.5 / fps }
+        return out
     }
     var keptDuration: Double { kept.reduce(0) { $0 + $1.upperBound - $1.lowerBound } }
-    var edited: Bool { state.trimIn > 0.001 || state.trimOut < duration - 0.001 || !state.cuts.isEmpty }
+    var edited: Bool {
+        state.trimIn > 0.001 || state.trimOut < duration - 0.001 || !state.removed.isEmpty
+    }
+    var removedCount: Int { parts.filter { $0.removed && $0.end > state.trimIn && $0.start < state.trimOut }.count }
+
+    func part(at t: Double) -> Part? { parts.first { t >= $0.start && t < $0.end } ?? parts.last }
+    var selectedPart: Part? { selected.flatMap { s in parts.first { $0.start == s } } }
 
     func snap(_ t: Double) -> Double { max(0, min(duration, (t * fps).rounded() / fps)) }
 
@@ -122,8 +134,8 @@ final class EditorModel: ObservableObject {
         if zoom > 1, t > viewStart + span * 0.92 { viewStart = t - span * 0.08; clampView() }
         let eps = 0.5 / fps
         if t >= state.trimOut - eps || t < state.trimIn - eps { loopToStart(); return }
-        if let c = state.cuts.first(where: { t >= $0.start - eps && t < $0.end - eps }) {
-            if c.end >= state.trimOut - eps { loopToStart() } else { seek(c.end) }
+        if let p = part(at: t + eps), p.removed {
+            if p.end >= state.trimOut - eps { loopToStart() } else { seek(p.end) }
         }
     }
 
@@ -133,22 +145,15 @@ final class EditorModel: ObservableObject {
     }
 
     func togglePlay() {
-        if playing {
-            player.pause(); playing = false
-            return
-        }
+        if playing { player.pause(); playing = false; return }
         let eps = 0.5 / fps
         let inside = kept.contains { current >= $0.lowerBound - eps && current < $0.upperBound - eps }
-        if !inside {
-            // Jump to the next kept part after the playhead, or the first one.
-            let next = kept.first { $0.lowerBound >= current } ?? kept.first
-            if let next { seek(next.lowerBound) }
-        }
+        if !inside, let next = kept.first(where: { $0.lowerBound >= current }) ?? kept.first { seek(next.lowerBound) }
         player.play(); playing = true
     }
 
-    /// Coalesced seeking: while a seek is in flight, only the latest target is kept, so dragging
-    /// the playhead never queues up dozens of seeks (that's what made scrubbing feel sticky).
+    /// Coalesced seeking: only the newest target is kept while a seek is in flight, so scrubbing
+    /// never queues up dozens of seeks.
     func seek(_ t: Double, precise: Bool = true) {
         let c = max(0, min(duration, t))
         current = c
@@ -174,14 +179,13 @@ final class EditorModel: ObservableObject {
         ensureVisible(current)
     }
 
-    // MARK: zoom / view
+    // MARK: zoom
 
     func clampView() { viewStart = max(0, min(max(0, duration - span), viewStart)) }
     func ensureVisible(_ t: Double) {
         guard zoom > 1 else { return }
         if t < viewStart || t > viewStart + span { viewStart = t - span / 2; clampView() }
     }
-    /// Zoom keeping `anchor` (seconds) under the same spot on screen.
     func setZoom(_ z: Double, anchor: Double? = nil) {
         let a = anchor ?? current
         let frac = span > 0 ? (a - viewStart) / span : 0.5
@@ -203,73 +207,78 @@ final class EditorModel: ObservableObject {
         guard let last = undoStack.popLast() else { return }
         redoStack.append(state); state = last
         canUndo = !undoStack.isEmpty; canRedo = true
-        selection = nil
+        validateSelection()
     }
 
     func redo() {
         guard let next = redoStack.popLast() else { return }
         undoStack.append(state); state = next
         canUndo = true; canRedo = !redoStack.isEmpty
-        selection = nil
+        validateSelection()
     }
 
-    func setSelection(_ a: Double, _ b: Double) {
-        let lo = snap(min(a, b)), hi = snap(max(a, b))
-        selection = hi - lo >= minLen ? lo...hi : nil
+    private func validateSelection() {
+        if let s = selected, !parts.contains(where: { $0.start == s }) { selected = nil }
     }
 
-    func clearSelection() { selection = nil }
-
-    /// Remove the selected section (or restore if it's exactly an existing cut).
-    func removeSelection() {
-        guard let sel = selection else { return }
-        let lo = max(sel.lowerBound, state.trimIn), hi = min(sel.upperBound, state.trimOut)
-        guard hi - lo >= minLen else { selection = nil; return }
-        var next = state
-        next.cuts.append(Cut(start: lo, end: hi))
-        next.cuts = Self.normalized(next.cuts)
-        if Self.keptLength(next, fps: fps) < minLen { message = "That would remove everything"; return }
+    /// Cut the clip in two at the playhead. Both halves keep the original part's state.
+    func split() {
+        let t = snap(current)
+        guard t > minLen, t < duration - minLen,
+              !state.splits.contains(where: { abs($0 - t) < minLen }) else {
+            message = "Move the playhead away from the existing cut to split"
+            return
+        }
         checkpoint()
-        state = next
-        selection = nil
+        let wasRemoved = part(at: t)?.removed ?? false
+        state.splits.append(t)
+        state.splits.sort()
+        if wasRemoved { state.removed.insert(t) }
+        selected = t                      // select the right-hand half — the usual next step is Delete
+        message = nil
+    }
+
+    /// Delete the selected part (or restore it if it's already deleted).
+    func toggleSelected() {
+        guard let p = selectedPart ?? part(at: current) else { return }
+        if !p.removed {
+            // Don't allow deleting the last thing that's left.
+            let remaining = kept.filter { !($0.lowerBound >= p.start - 1e-6 && $0.upperBound <= p.end + 1e-6) }
+            if remaining.isEmpty { message = "That's the only part left"; return }
+        }
+        checkpoint()
+        if p.removed { state.removed.remove(p.start) } else { state.removed.insert(p.start) }
+        selected = p.start
         if playing { onTime(current) }
     }
 
-    /// Keep only the selection (trim both ends to it).
-    func keepSelection() {
-        guard let sel = selection else { return }
+    func restore(_ start: Double) {
+        guard state.removed.contains(start) else { return }
         checkpoint()
-        state.trimIn = sel.lowerBound
-        state.trimOut = sel.upperBound
-        state.cuts = state.cuts.filter { $0.end > sel.lowerBound && $0.start < sel.upperBound }
-        selection = nil
-        seek(sel.lowerBound)
+        state.removed.remove(start)
     }
 
-    func restoreCut(_ id: UUID) {
-        checkpoint()
-        state.cuts.removeAll { $0.id == id }
+    func select(at t: Double) {
+        selected = parts.count > 1 ? part(at: t)?.start : nil
     }
 
     func trimStartToPlayhead() {
         let t = snap(current)
         guard t < state.trimOut - minLen else { return }
-        checkpoint()
-        state.trimIn = t
+        checkpoint(); state.trimIn = t
     }
 
     func trimEndToPlayhead() {
         let t = snap(current)
         guard t > state.trimIn + minLen else { return }
-        checkpoint()
-        state.trimOut = t
+        checkpoint(); state.trimOut = t
     }
 
     func resetEdits() {
-        guard edited else { return }
+        guard edited || !state.splits.isEmpty else { return }
         checkpoint()
-        state = EditState(trimIn: 0, trimOut: duration, cuts: [])
-        selection = nil
+        state = EditState(trimIn: 0, trimOut: duration, splits: [], removed: [])
+        selected = nil
     }
 
     // Live drags: one undo step per gesture.
@@ -278,7 +287,7 @@ final class EditorModel: ObservableObject {
         if playing { player.pause(); playing = false }
     }
     func endDrag() {
-        if let o = dragOrigin, o != state { checkpoint(o); state.cuts = Self.normalized(state.cuts) }
+        if let o = dragOrigin, o != state { checkpoint(o) }
         dragOrigin = nil
     }
     func dragTrimIn(_ t: Double) {
@@ -289,27 +298,19 @@ final class EditorModel: ObservableObject {
         state.trimOut = snap(min(duration, max(state.trimIn + minLen, t)))
         seek(state.trimOut, precise: false)
     }
-    func dragCutEdge(_ id: UUID, start: Bool, _ t: Double) {
-        guard let i = state.cuts.firstIndex(where: { $0.id == id }) else { return }
-        if start { state.cuts[i].start = snap(max(0, min(state.cuts[i].end - minLen, t))) }
-        else { state.cuts[i].end = snap(min(duration, max(state.cuts[i].start + minLen, t))) }
-        seek(start ? state.cuts[i].start : state.cuts[i].end, precise: false)
-    }
-
-    private static func normalized(_ cuts: [Cut]) -> [Cut] {
-        var out: [Cut] = []
-        for c in cuts.sorted(by: { $0.start < $1.start }) {
-            if var last = out.last, c.start <= last.end + 1e-6 {
-                last.end = max(last.end, c.end); out[out.count - 1] = last
-            } else { out.append(c) }
-        }
-        return out
-    }
-
-    private static func keptLength(_ s: EditState, fps: Double) -> Double {
-        var total = s.trimOut - s.trimIn
-        for c in s.cuts { total -= max(0, min(c.end, s.trimOut) - max(c.start, s.trimIn)) }
-        return total
+    /// Move split `i` (index into the sorted splits) — the part it starts keeps its deleted state.
+    func dragSplit(_ i: Int, _ t: Double) {
+        var s = state.splits.sorted()
+        guard s.indices.contains(i) else { return }
+        let lo = (i > 0 ? s[i - 1] : 0) + minLen
+        let hi = (i + 1 < s.count ? s[i + 1] : duration) - minLen
+        let old = s[i], new = snap(max(lo, min(hi, t)))
+        guard new != old else { return }
+        s[i] = new
+        state.splits = s
+        if state.removed.remove(old) != nil { state.removed.insert(new) }
+        if selected == old { selected = new }
+        seek(new, precise: false)
     }
 
     // MARK: keys (no animation on any of these — they're used constantly)
@@ -323,18 +324,19 @@ final class EditorModel: ObservableObject {
             let ch = e.charactersIgnoringModifiers?.lowercased()
             if f == .command, ch == "z" { self.undo(); return nil }
             if f == [.command, .shift], ch == "z" { self.redo(); return nil }
+            if f == .command, ch == "b" { self.split(); return nil }
             guard f.subtracting(.shift).isEmpty else { return e }
             let shift = f.contains(.shift)
             switch e.keyCode {
             case 49: self.togglePlay()                                          // space
             case 123: self.step(shift ? -Int(self.fps) : -1)                     // ←
             case 124: self.step(shift ? Int(self.fps) : 1)                       // →
-            case 51, 117:                                                        // ⌫ ⌦
-                if self.selection != nil { self.removeSelection() } else { return e }
+            case 51, 117: self.toggleSelected()                                  // ⌫ ⌦
             case 53:                                                             // esc
-                if self.selection != nil { self.clearSelection() } else { return e }
+                if self.selected != nil { self.selected = nil } else { return e }
             default:
                 switch ch {
+                case "s": self.split()
                 case "i": self.trimStartToPlayhead()
                 case "o": self.trimEndToPlayhead()
                 case "=", "+": self.setZoom(self.zoom * 1.6)
@@ -353,6 +355,7 @@ final class EditorModel: ObservableObject {
                                end: CMTime(seconds: $0.upperBound, preferredTimescale: 60_000)) }
     }
 
+    /// Lossless — the default everywhere. Saves next to the original, never over it.
     func saveAsNew(select: @escaping (URL) -> Void) {
         guard edited, exportProgress == nil else { return }
         let base = url.deletingPathExtension().lastPathComponent
@@ -360,13 +363,13 @@ final class EditorModel: ObservableObject {
         var dest = dir.appendingPathComponent("\(base) edit.mp4")
         var n = 2
         while FileManager.default.fileExists(atPath: dest.path) { dest = dir.appendingPathComponent("\(base) edit \(n).mp4"); n += 1 }
-        run(to: dest, res: .source, codec: nil) { select(dest) }
+        run(to: dest, quality: .original) { select(dest) }
     }
 
-    func export(res: ExportResolution, codec: Codec) {
+    func export(quality: ExportQuality) {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.mpeg4Movie]
-        panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + ".mp4"
+        panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + (edited ? " edit" : "") + ".mp4"
         panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         panel.canCreateDirectories = true
         presentPanel(panel) { [weak self] resp in
@@ -375,35 +378,65 @@ final class EditorModel: ObservableObject {
                 self.message = "Choose a different name — that's the original clip"
                 return
             }
-            self.run(to: dest, res: res, codec: codec) { NSWorkspace.shared.activateFileViewerSelecting([dest]) }
+            self.run(to: dest, quality: quality) { NSWorkspace.shared.activateFileViewerSelecting([dest]) }
         }
     }
 
-    private func run(to dest: URL, res: ExportResolution, codec: Codec?, done: @escaping () -> Void) {
+    private func run(to dest: URL, quality: ExportQuality, done: @escaping () -> Void) {
         if playing { togglePlay() }
         exportProgress = 0
         message = nil
         let src = url, edited = edited, ranges = ranges
+        // Write next to the destination under a hidden name, then move into place: a failed or
+        // interrupted export can never replace an existing file with a broken one.
+        let temp = dest.deletingLastPathComponent().appendingPathComponent(".\(dest.lastPathComponent).partial")
         Task {
             do {
-                let srcCodec = await Exporter.codec(of: src)
-                let c = codec ?? srcCodec
-                if !edited && res == .source && c == srcCodec {
-                    try? FileManager.default.removeItem(at: dest)
-                    try FileManager.default.copyItem(at: src, to: dest)       // nothing changed: lossless copy
+                try? FileManager.default.removeItem(at: temp)
+                if !edited && quality == .original {
+                    try FileManager.default.copyItem(at: src, to: temp)       // nothing changed: exact copy
+                } else if quality == .original {
+                    try await Exporter.exportOriginal(src, to: temp, ranges: ranges) { p in
+                        MainActor.assumeIsolated { if self.exportProgress != nil { self.exportProgress = p } }
+                    }
                 } else {
-                    try await Exporter.export(src, to: dest, ranges: ranges, resolution: res, codec: c) { p in
+                    try await Exporter.export(src, to: temp, ranges: ranges, resolution: quality == .h264_720 ? .p720 : (quality == .h264_1080 ? .p1080 : .source),
+                                              codec: .h264) { p in
                         MainActor.assumeIsolated { if self.exportProgress != nil { self.exportProgress = p } }
                     }
                 }
+                if FileManager.default.fileExists(atPath: dest.path) { try FileManager.default.removeItem(at: dest) }
+                try FileManager.default.moveItem(at: temp, to: dest)
                 exportProgress = nil
                 message = "Saved \(dest.lastPathComponent)"
                 Library.shared.refresh()
                 done()
             } catch {
+                try? FileManager.default.removeItem(at: temp)
                 exportProgress = nil
                 message = error.localizedDescription
             }
+        }
+    }
+}
+
+enum ExportQuality: String, CaseIterable, Identifiable {
+    case original, h264, h264_1080, h264_720
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .original: "Original"
+        case .h264: "H.264"
+        case .h264_1080: "1080p"
+        case .h264_720: "720p"
+        }
+    }
+    var detail: String {
+        switch self {
+        case .original: "Exact original video and sound — no quality loss, takes seconds. Each part starts on the nearest keyframe (up to 1 s earlier)."
+        case .h264: "Re-encoded to H.264 at the original resolution and a matching bitrate. Frame-exact cuts; plays everywhere."
+        case .h264_1080: "H.264, scaled to 1080p. Frame-exact cuts."
+        case .h264_720: "H.264, scaled to 720p — smallest file. Frame-exact cuts."
         }
     }
 }
@@ -415,7 +448,7 @@ struct PlayerSurface: NSViewRepresentable {
         v.player = player
         v.controlsStyle = .none
         v.videoGravity = .resizeAspect
-        v.allowsVideoFrameAnalysis = false      // no Live Text button over gameplay
+        v.allowsVideoFrameAnalysis = false
         v.wantsLayer = true
         v.layer?.backgroundColor = NSColor.black.cgColor
         return v
@@ -428,8 +461,7 @@ struct EditorView: View {
     @EnvironmentObject var model: AppModel
     @StateObject private var m: EditorModel
     @Local private var showExport = false
-    @Local private var exportRes: ExportResolution = .source
-    @Local private var exportCodec: Codec = .h264
+    @Local private var quality: ExportQuality = .original
 
     init(clip: Clip) {
         self.clip = clip
@@ -477,32 +509,23 @@ struct EditorView: View {
 
             Spacer(minLength: 12)
 
-            if let sel = m.selection {
-                // Context bar: what you can do with the selected section.
-                HStack(spacing: 8) {
-                    Text("\(String(format: "%.2f", sel.upperBound - sel.lowerBound))s selected")
-                        .font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.sub)
-                    Button { m.removeSelection() } label: {
-                        Label("Remove section", systemImage: "scissors").labelStyle(.titleAndIcon)
-                    }
-                    .buttonStyle(PrimaryButtonStyle(fill: Theme.rec, fg: .white))
-                    .help("Cut this part out (⌫)")
-                    Button("Keep only this") { m.keepSelection() }.buttonStyle(GhostButtonStyle())
-                    CircleButton(symbol: "xmark", help: "Clear selection (Esc)", tint: Theme.sub, size: 28) { m.clearSelection() }
-                }
-            } else {
-                HStack(spacing: 2) {
-                    ToolChip(symbol: "arrow.right.to.line", label: "Trim start here", key: "I", action: m.trimStartToPlayhead)
-                    ToolChip(symbol: "arrow.left.to.line", label: "Trim end here", key: "O", action: m.trimEndToPlayhead)
-                    Rectangle().fill(Color.white.opacity(0.08)).frame(width: 1, height: 18).padding(.horizontal, 6)
-                    CircleButton(symbol: "arrow.uturn.backward", help: "Undo (⌘Z)", tint: m.canUndo ? Theme.text : Theme.faint, size: 30, action: m.undo)
-                        .disabled(!m.canUndo)
-                    CircleButton(symbol: "arrow.uturn.forward", help: "Redo (⇧⌘Z)", tint: m.canRedo ? Theme.text : Theme.faint, size: 30, action: m.redo)
-                        .disabled(!m.canRedo)
-                }
-                .padding(4)
-                .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Color.white.opacity(0.05)))
+            HStack(spacing: 2) {
+                ToolChip(symbol: "scissors", label: "Split", key: "S", action: m.split)
+                ToolChip(symbol: m.selectedPart?.removed == true ? "arrow.uturn.backward" : "trash",
+                         label: m.selectedPart?.removed == true ? "Restore part" : "Delete part", key: "⌫",
+                         tint: m.selectedPart != nil && m.selectedPart?.removed != true ? Theme.rec : nil,
+                         action: m.toggleSelected)
+                Rectangle().fill(Color.white.opacity(0.08)).frame(width: 1, height: 18).padding(.horizontal, 6)
+                ToolChip(symbol: "arrow.right.to.line", label: "Trim start", key: "I", action: m.trimStartToPlayhead)
+                ToolChip(symbol: "arrow.left.to.line", label: "Trim end", key: "O", action: m.trimEndToPlayhead)
+                Rectangle().fill(Color.white.opacity(0.08)).frame(width: 1, height: 18).padding(.horizontal, 6)
+                CircleButton(symbol: "arrow.uturn.backward", help: "Undo (⌘Z)", tint: m.canUndo ? Theme.text : Theme.faint, size: 30, action: m.undo)
+                    .disabled(!m.canUndo)
+                CircleButton(symbol: "arrow.uturn.forward", help: "Redo (⇧⌘Z)", tint: m.canRedo ? Theme.text : Theme.faint, size: 30, action: m.redo)
+                    .disabled(!m.canRedo)
             }
+            .padding(4)
+            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Color.white.opacity(0.05)))
 
             Spacer(minLength: 12)
 
@@ -518,32 +541,32 @@ struct EditorView: View {
             VStack(alignment: .trailing, spacing: 1) {
                 Text(timecode(m.keptDuration)).font(Theme.mono(13, .semibold))
                     .foregroundStyle(m.edited ? Theme.trim : Theme.sub)
-                Text(m.edited ? editSummary : "Full length")
-                    .font(.system(size: 11)).foregroundStyle(Theme.faint)
+                Text(summary).font(.system(size: 11)).foregroundStyle(Theme.faint)
             }
             .frame(minWidth: 96, alignment: .trailing)
         }
     }
 
-    var editSummary: String {
-        let n = m.state.cuts.count
+    var summary: String {
+        guard m.edited else { return m.parts.count > 1 ? "\(m.parts.count) parts" : "Full length" }
         let trimmed = m.state.trimIn > 0.001 || m.state.trimOut < m.duration - 0.001
-        return [trimmed ? "trimmed" : nil, n > 0 ? "\(n) cut\(n == 1 ? "" : "s")" : nil].compactMap { $0 }.joined(separator: " · ")
+        let n = m.removedCount
+        return [trimmed ? "trimmed" : nil, n > 0 ? "\(n) deleted" : nil].compactMap { $0 }.joined(separator: " · ")
     }
 
     var footer: some View {
         HStack(spacing: 10) {
             if let p = m.exportProgress {
                 Ring(progress: Double(p), size: 14)
-                Text("Exporting \(Int(p * 100))%").font(.system(size: 12)).foregroundStyle(Theme.sub)
+                Text("Saving \(Int(p * 100))%").font(.system(size: 12)).foregroundStyle(Theme.sub)
             } else if let msg = m.message {
                 Text(msg).font(.system(size: 12)).foregroundStyle(Theme.sub).lineLimit(1)
             } else {
-                Text("Drag across the strip to select a part to remove · drag the yellow handles to trim · click to move the playhead")
+                Text("S splits at the playhead · click a part, then ⌫ to delete it · drag the yellow handles to trim")
                     .font(.system(size: 12)).foregroundStyle(Theme.faint).lineLimit(1)
             }
             Spacer()
-            if m.edited {
+            if m.edited || !m.state.splits.isEmpty {
                 Button("Revert") { m.resetEdits() }.buttonStyle(GhostButtonStyle(fg: Theme.sub))
             }
             Button("Export…") { showExport = true }
@@ -553,26 +576,27 @@ struct EditorView: View {
             Button(m.exportProgress != nil ? "Saving…" : "Save as new clip") { m.saveAsNew { model.selectedClip = $0 } }
                 .buttonStyle(PrimaryButtonStyle(fill: m.edited ? Theme.trim : Color.white.opacity(0.08), fg: m.edited ? .black : Theme.faint))
                 .disabled(!m.edited || m.exportProgress != nil)
+                .help("Saves your edit in original quality next to this clip")
         }
     }
 
     var exportPopover: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Export").font(.system(size: 14, weight: .semibold))
-            Segmented(selection: $exportRes, options: ExportResolution.allCases.map { ($0, $0.rawValue) })
-            Segmented(selection: $exportCodec, options: [(.h264, "H.264"), (.hevc, "HEVC")])
-            Text(m.edited ? "Exports your edit (\(timecode(m.keptDuration))), frame-accurate, same frame rate."
-                          : "Exports the whole clip at its original frame rate.")
+            Segmented(selection: $quality, options: ExportQuality.allCases.map { ($0, $0.label) })
+            Text(quality.detail)
                 .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Text(m.edited ? "Exports your edit · \(timecode(m.keptDuration))" : "Exports the whole clip · \(timecode(m.duration))")
+                .font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.sub)
             HStack {
                 Spacer()
                 Button("Choose location…") {
                     showExport = false
-                    DispatchQueue.main.async { m.export(res: exportRes, codec: exportCodec) }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { m.export(quality: quality) }
                 }.buttonStyle(PrimaryButtonStyle())
             }
         }
-        .padding(18).frame(width: 300)
+        .padding(18).frame(width: 340)
         .preferredColorScheme(.dark)
     }
 }
@@ -581,6 +605,7 @@ struct ToolChip: View {
     let symbol: String
     let label: String
     let key: String
+    var tint: Color? = nil
     let action: () -> Void
     @Local private var hover = false
     var body: some View {
@@ -590,7 +615,7 @@ struct ToolChip: View {
                 Text(label).font(.system(size: 12, weight: .medium))
                 Text(key).font(.system(size: 10.5, weight: .medium, design: .rounded)).foregroundStyle(Theme.faint)
             }
-            .foregroundStyle(hover ? Theme.text : Theme.sub)
+            .foregroundStyle(tint ?? (hover ? Theme.text : Theme.sub))
             .padding(.horizontal, 10).frame(height: 30)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(hover ? 0.08 : 0)))
             .contentShape(Rectangle())
@@ -603,29 +628,26 @@ struct ToolChip: View {
 
 // MARK: timeline
 
-/// Ruler + filmstrip + trim handles + cuts + selection + playhead, drawn in one Canvas with one
-/// gesture so hit-testing is predictable: handles and cut edges win, a click seeks, a drag selects.
+/// Ruler + filmstrip + parts + trim handles + playhead in one Canvas with one gesture.
+/// Grab priority: trim handles, split lines, the restore button; anything else moves the playhead.
 struct TimelineView: View {
     @ObservedObject var m: EditorModel
     private let rulerH: CGFloat = 22
     private let stripH: CGFloat = 66
     private let overviewH: CGFloat = 14
     private let handleW: CGFloat = 12
+    @Local private var hoverX: CGFloat? = nil
+    @Local private var pinchBase: Double? = nil
     private var mode: Mode {
         get { m.dragMode }
         nonmutating set { m.dragMode = newValue }
     }
-    @Local private var hoverX: CGFloat? = nil
-    @Local private var pinchBase: Double? = nil
 
-    enum Mode: Equatable {
-        case idle, pending, scrub, select(Double), trimIn, trimOut, cutEdge(UUID, Bool), restore(UUID), pan(Double)
-    }
+    enum Mode: Equatable { case idle, pending, scrub, trimIn, trimOut, split(Int), restore(Double), pan }
 
     var body: some View {
         GeometryReader { g in
-            let W = g.size.width
-            let geo = Geo(W: W, viewStart: m.viewStart, span: m.span, duration: m.duration)
+            let geo = Geo(W: g.size.width, viewStart: m.viewStart, span: m.span, duration: m.duration)
             Canvas { ctx, _ in draw(ctx, geo) }
                 .contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 0)
@@ -653,7 +675,7 @@ struct TimelineView: View {
         let W: CGFloat, viewStart: Double, span: Double, duration: Double
         func x(_ t: Double) -> CGFloat { CGFloat((t - viewStart) / span) * W }
         func t(_ x: CGFloat) -> Double { max(0, min(duration, viewStart + Double(x / W) * span)) }
-        func ox(_ t: Double) -> CGFloat { duration > 0 ? CGFloat(t / duration) * W : 0 }   // overview bar
+        func ox(_ t: Double) -> CGFloat { duration > 0 ? CGFloat(t / duration) * W : 0 }
     }
 
     // MARK: hit testing
@@ -661,40 +683,36 @@ struct TimelineView: View {
     private var stripTop: CGFloat { rulerH }
     private var stripBottom: CGFloat { rulerH + stripH }
 
-    func restoreRect(_ c: Cut, _ g: Geo) -> CGRect {
-        let cx = (g.x(c.start) + g.x(c.end)) / 2
+    func restoreRect(_ p: Part, _ g: Geo) -> CGRect {
+        let cx = (g.x(p.start) + g.x(p.end)) / 2
         return CGRect(x: cx - 12, y: stripTop + stripH / 2 - 12, width: 24, height: 24)
     }
 
-    private func hit(_ p: CGPoint, _ g: Geo) -> Mode {
-        if p.y > stripBottom + 2 { return m.zoom > 1 ? .pan(g.t(0)) : .scrub }
-        if p.y < stripTop { return .scrub }
+    func hit(_ pt: CGPoint, _ g: Geo) -> Mode {
+        if pt.y > stripBottom + 2 { return m.zoom > 1 ? .pan : .scrub }
+        if pt.y < stripTop { return .scrub }
         let s = m.state
-        for c in s.cuts where g.x(c.end) - g.x(c.start) > 34 && restoreRect(c, g).insetBy(dx: -4, dy: -4).contains(p) {
-            return .restore(c.id)
+        for p in m.parts where p.removed && g.x(p.end) - g.x(p.start) > 34 && restoreRect(p, g).insetBy(dx: -4, dy: -4).contains(pt) {
+            return .restore(p.start)
         }
-        if abs(p.x - (g.x(s.trimIn) + handleW / 2)) <= handleW { return .trimIn }
-        if abs(p.x - (g.x(s.trimOut) - handleW / 2)) <= handleW { return .trimOut }
-        for c in s.cuts {
-            if abs(p.x - g.x(c.start)) <= 6 { return .cutEdge(c.id, true) }
-            if abs(p.x - g.x(c.end)) <= 6 { return .cutEdge(c.id, false) }
-        }
+        if abs(pt.x - (g.x(s.trimIn) + handleW / 2)) <= handleW { return .trimIn }
+        if abs(pt.x - (g.x(s.trimOut) - handleW / 2)) <= handleW { return .trimOut }
+        for (i, x) in s.splits.sorted().enumerated() where abs(pt.x - g.x(x)) <= 6 { return .split(i) }
         return .pending
     }
 
     private func cursor(for p: CGPoint, _ g: Geo) -> NSCursor {
         switch hit(p, g) {
-        case .trimIn, .trimOut, .cutEdge: return .resizeLeftRight
+        case .trimIn, .trimOut, .split: return .resizeLeftRight
         case .restore: return .pointingHand
         case .pan: return .openHand
         default: return .arrow
         }
     }
 
-    /// Snap a time to nearby edges / the playhead (within 7 pt) so cuts line up exactly.
+    /// Snap to the playhead and other edges within 7 pt, never to the thing being dragged.
     private func snapped(_ t: Double, _ g: Geo, ignore: Double? = nil) -> Double {
-        // Never include the selection being dragged: snapping to its own last position makes it stick.
-        let targets = [m.current, m.state.trimIn, m.state.trimOut] + m.state.cuts.flatMap { [$0.start, $0.end] }
+        let targets = [m.current, m.state.trimIn, m.state.trimOut] + m.state.splits
         let x = g.x(t)
         let best = targets.filter { $0 != ignore }.min { abs(g.x($0) - x) < abs(g.x($1) - x) }
         if let best, abs(g.x(best) - x) <= 7 { return best }
@@ -707,8 +725,8 @@ struct TimelineView: View {
         if mode == .idle {
             let h = hit(start, g)
             switch h {
-            case .trimIn, .trimOut, .cutEdge: m.beginDrag()
-            case .scrub: if m.playing { m.togglePlay() }
+            case .trimIn, .trimOut, .split: m.beginDrag()
+            case .scrub, .pending: if m.playing { m.togglePlay() }
             default: break
             }
             mode = h
@@ -716,22 +734,15 @@ struct TimelineView: View {
         let t = g.t(location.x)
         switch mode {
         case .pending:
-            if abs(translation.width) > 4 {
-                let anchor = snapped(g.t(start.x), g)
-                mode = .select(anchor)
-                if m.playing { m.togglePlay() }
-                m.setSelection(anchor, snapped(t, g))
-            }
-        case .select(let anchor): m.setSelection(anchor, snapped(t, g))
+            if abs(translation.width) > 4 { mode = .scrub; m.seek(t, precise: false) }
         case .scrub: m.seek(t, precise: false)
         case .trimIn: m.dragTrimIn(snapped(t, g, ignore: m.state.trimIn))
         case .trimOut: m.dragTrimOut(snapped(t, g, ignore: m.state.trimOut))
-        case .cutEdge(let id, let start):
-            let cur = m.state.cuts.first { $0.id == id }.map { start ? $0.start : $0.end }
-            m.dragCutEdge(id, start: start, snapped(t, g, ignore: cur))
+        case .split(let i):
+            let cur = m.state.splits.sorted()[safe: i]
+            m.dragSplit(i, snapped(t, g, ignore: cur))
         case .pan:
-            let frac = Double(location.x / g.W)
-            m.viewStart = frac * m.duration - m.span / 2
+            m.viewStart = Double(location.x / g.W) * m.duration - m.span / 2
             m.clampView()
         default: break
         }
@@ -741,15 +752,15 @@ struct TimelineView: View {
         let t = g.t(location.x)
         switch mode {
         case .pending:
-            // A plain click: move the playhead. Clicking outside the selection clears it.
-            if let sel = m.selection, !sel.contains(t) { m.clearSelection() }
+            // A click: move the playhead there and select the part under it. Never edits.
             m.seek(m.snap(t))
-        case .restore(let id):
-            if let c = m.state.cuts.first(where: { $0.id == id }), restoreRect(c, g).insetBy(dx: -6, dy: -6).contains(location) {
-                m.restoreCut(id)
+            m.select(at: t)
+        case .restore(let s):
+            if let p = m.parts.first(where: { $0.start == s }), restoreRect(p, g).insetBy(dx: -6, dy: -6).contains(location) {
+                m.restore(s)
             }
         case .scrub: m.seek(m.snap(t))
-        case .trimIn, .trimOut, .cutEdge: m.endDrag()
+        case .trimIn, .trimOut, .split: m.endDrag()
         default: break
         }
         mode = .idle
@@ -781,10 +792,10 @@ struct TimelineView: View {
             tt += minor
         }
 
-        // Filmstrip
         ctx.drawLayer { l in
             l.clip(to: Path(roundedRect: strip, cornerRadius: 8, style: .continuous))
             l.fill(Path(strip), with: .color(Theme.surface))
+            // Filmstrip
             let n = max(1, m.thumbs.count)
             let tileW = W * CGFloat(m.zoom) / CGFloat(n)
             for (i, th) in m.thumbs.enumerated() {
@@ -803,9 +814,9 @@ struct TimelineView: View {
             l.fill(Path(CGRect(x: 0, y: stripTop, width: max(0, g.x(s.trimIn)), height: stripH)), with: .color(.black.opacity(0.68)))
             l.fill(Path(CGRect(x: g.x(s.trimOut), y: stripTop, width: max(0, W - g.x(s.trimOut)), height: stripH)), with: .color(.black.opacity(0.68)))
 
-            // Cuts: dark + red hatch
-            for c in s.cuts {
-                let r = CGRect(x: g.x(c.start), y: stripTop, width: max(1, g.x(c.end) - g.x(c.start)), height: stripH)
+            // Deleted parts: dark + red hatch
+            for p in m.parts where p.removed {
+                let r = CGRect(x: g.x(p.start), y: stripTop, width: max(1, g.x(p.end) - g.x(p.start)), height: stripH)
                 l.fill(Path(r), with: .color(.black.opacity(0.74)))
                 var hatch = Path()
                 var sx = r.minX - stripH
@@ -814,31 +825,37 @@ struct TimelineView: View {
                     hl.clip(to: Path(r))
                     hl.stroke(hatch, with: .color(Theme.rec.opacity(0.4)), lineWidth: 1)
                 }
-                l.fill(Path(CGRect(x: r.minX, y: r.minY, width: 2, height: r.height)), with: .color(Theme.rec))
-                l.fill(Path(CGRect(x: r.maxX - 2, y: r.minY, width: 2, height: r.height)), with: .color(Theme.rec))
             }
 
-            // Selection
-            if let sel = m.selection {
-                let r = CGRect(x: g.x(sel.lowerBound), y: stripTop, width: g.x(sel.upperBound) - g.x(sel.lowerBound), height: stripH)
-                l.fill(Path(r), with: .color(.white.opacity(0.16)))
-                l.stroke(Path(roundedRect: r.insetBy(dx: 0.75, dy: 0.75), cornerRadius: 3), with: .color(.white.opacity(0.9)), lineWidth: 1.5)
+            // Selected part: white outline
+            if let p = m.selectedPart {
+                let r = CGRect(x: g.x(p.start), y: stripTop, width: g.x(p.end) - g.x(p.start), height: stripH)
+                l.fill(Path(r), with: .color(.white.opacity(p.removed ? 0.04 : 0.10)))
+                l.stroke(Path(roundedRect: r.insetBy(dx: 1.25, dy: 1.25), cornerRadius: 4), with: .color(.white), lineWidth: 2.5)
             }
         }
 
-        // Restore buttons on cuts
-        for c in s.cuts where g.x(c.end) - g.x(c.start) > 34 {
-            let r = restoreRect(c, g)
+        // Split lines (white, with a grab knob)
+        for x in s.splits {
+            let px = g.x(x)
+            guard px > -4, px < W + 4 else { continue }
+            ctx.fill(Path(CGRect(x: px - 1, y: stripTop - 4, width: 2, height: stripH + 8)), with: .color(Theme.text))
+            ctx.fill(Path(roundedRect: CGRect(x: px - 4, y: stripTop - 8, width: 8, height: 6), cornerRadius: 1.5), with: .color(Theme.text))
+        }
+
+        // Restore buttons on deleted parts
+        for p in m.parts where p.removed && g.x(p.end) - g.x(p.start) > 34 {
+            let r = restoreRect(p, g)
             ctx.fill(Path(ellipseIn: r), with: .color(Color(hex: 0x2A2A2F)))
             ctx.stroke(Path(ellipseIn: r), with: .color(.white.opacity(0.15)), lineWidth: 1)
             ctx.draw(Image(systemName: "arrow.uturn.backward").resizable(), in: r.insetBy(dx: 7, dy: 7))
-            if g.x(c.end) - g.x(c.start) > 110 {
-                ctx.draw(Text("Removed \(String(format: "%.1f", c.length))s").font(.system(size: 10, weight: .medium)).foregroundColor(Theme.rec),
+            if g.x(p.end) - g.x(p.start) > 110 {
+                ctx.draw(Text("Deleted \(String(format: "%.1f", p.length))s").font(.system(size: 10, weight: .medium)).foregroundColor(Theme.rec),
                          at: CGPoint(x: r.midX, y: r.maxY + 10), anchor: .center)
             }
         }
 
-        // Trim frame + handles (yellow, Photos-style)
+        // Trim frame + handles
         let xi = g.x(s.trimIn), xo = g.x(s.trimOut)
         if xo > xi {
             ctx.fill(Path(CGRect(x: xi, y: stripTop, width: xo - xi, height: 2.5)), with: .color(Theme.trim))
@@ -853,36 +870,35 @@ struct TimelineView: View {
         }
 
         // Hover readout
-        if let hx = hoverX, mode == .idle || mode == .pending {
-            ctx.fill(Path(CGRect(x: hx - 0.5, y: stripTop, width: 1, height: stripH)), with: .color(.white.opacity(0.35)))
+        if let hx = hoverX, mode == .idle {
+            ctx.fill(Path(CGRect(x: hx - 0.5, y: stripTop, width: 1, height: stripH)), with: .color(.white.opacity(0.3)))
             ctx.draw(Text(timecode(g.t(hx))).font(Theme.mono(9.5, .medium)).foregroundColor(Theme.text),
                      at: CGPoint(x: min(max(hx, 30), W - 30), y: 6), anchor: .center)
         }
 
-        // Selection length label
-        if let sel = m.selection {
-            let cx = (g.x(sel.lowerBound) + g.x(sel.upperBound)) / 2
-            ctx.draw(Text(String(format: "%.2fs", sel.upperBound - sel.lowerBound)).font(Theme.mono(10, .semibold)).foregroundColor(.white),
-                     at: CGPoint(x: cx, y: stripTop + stripH / 2), anchor: .center)
-        }
-
-        // Playhead
+        // Playhead (yellow so it never reads as a split line)
         let px = g.x(m.current)
         if px >= -2 && px <= W + 2 {
-            ctx.fill(Path(CGRect(x: px - 1, y: 4, width: 2, height: stripBottom - 2)), with: .color(.white))
-            ctx.fill(Path(ellipseIn: CGRect(x: px - 5, y: 0, width: 10, height: 10)), with: .color(.white))
+            ctx.fill(Path(CGRect(x: px - 1, y: 4, width: 2, height: stripBottom - 2)), with: .color(Theme.trim))
+            var head = Path()
+            head.move(to: CGPoint(x: px - 6, y: 0)); head.addLine(to: CGPoint(x: px + 6, y: 0)); head.addLine(to: CGPoint(x: px, y: 8))
+            ctx.fill(head, with: .color(Theme.trim))
         }
 
-        // Overview bar (only when zoomed): whole clip + draggable viewport
+        // Overview bar when zoomed
         let oy = stripBottom + 6
         if m.zoom > 1 {
             ctx.fill(Path(roundedRect: CGRect(x: 0, y: oy + 3, width: W, height: 6), cornerRadius: 3), with: .color(.white.opacity(0.07)))
-            for c in s.cuts {
-                ctx.fill(Path(CGRect(x: g.ox(c.start), y: oy + 3, width: max(1, g.ox(c.end) - g.ox(c.start)), height: 6)), with: .color(Theme.rec.opacity(0.6)))
+            for p in m.parts where p.removed {
+                ctx.fill(Path(CGRect(x: g.ox(p.start), y: oy + 3, width: max(1, g.ox(p.end) - g.ox(p.start)), height: 6)), with: .color(Theme.rec.opacity(0.6)))
             }
             let vr = CGRect(x: g.ox(m.viewStart), y: oy + 1, width: max(8, g.ox(m.viewStart + m.span) - g.ox(m.viewStart)), height: 10)
             ctx.fill(Path(roundedRect: vr, cornerRadius: 4), with: .color(.white.opacity(0.22)))
-            ctx.fill(Path(CGRect(x: g.ox(m.current) - 0.5, y: oy, width: 1, height: 12)), with: .color(.white))
+            ctx.fill(Path(CGRect(x: g.ox(m.current) - 0.5, y: oy, width: 1, height: 12)), with: .color(Theme.trim))
         }
     }
+}
+
+extension Array {
+    subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil }
 }

@@ -196,8 +196,16 @@ enum Exporter {
         let cap: CGFloat? = resolution == .p1080 ? 1080 : (resolution == .p720 ? 720 : nil)
         if let cap, h > cap { w = (w * cap / h).rounded(); h = cap }
         let width = Int(w) & ~1, height = Int(h) & ~1
-        // ~0.12 bits/pixel/frame for H.264, ~0.08 for HEVC: visually lossless for game footage.
-        let bitrate = overrideBitrate ?? Int(Double(width * height) * max(fps, 30) * (codec == .h264 ? 0.12 : 0.08))
+        // Match the source, never undercut it: same bits per pixel as the recording (scaled for the
+        // output size), +60% when going HEVC → H.264 (H.264 needs more bits for the same look).
+        // The old fixed estimate exported a 32 Mbps recording at 10 Mbps — visibly worse.
+        let srcRate = Double(try await vTrack.load(.estimatedDataRate))
+        let srcCodec = await Exporter.codec(of: src)
+        let pixelRatio = Double(width * height) / max(1, Double(natural.width * natural.height))
+        let codecFactor = (srcCodec == .hevc && codec == .h264) ? 1.6 : ((srcCodec == .h264 && codec == .hevc) ? 0.75 : 1.1)
+        let matched = srcRate * pixelRatio * codecFactor
+        let floor = Double(width * height) * max(fps, 30) * (codec == .h264 ? 0.12 : 0.08)
+        let bitrate = overrideBitrate ?? Int(min(120_000_000, max(matched, floor)))
 
         try? FileManager.default.removeItem(at: dest)
         let writer = try AVAssetWriter(outputURL: dest, fileType: .mp4)
@@ -369,6 +377,186 @@ final class RangeFeeder {
         var o: CMSampleBuffer?
         CMSampleBufferCreateCopyWithNewTiming(allocator: nil, sampleBuffer: sb, sampleTimingEntryCount: 1,
                                               sampleTimingArray: &info, sampleBufferOut: &o)
+        return o
+    }
+}
+
+
+// MARK: original-quality export (no re-encode)
+
+extension Exporter {
+    /// Lossless: copies the recorded video and audio packets as-is, so the export looks and sounds
+    /// exactly like the recording and takes seconds. Each part starts on the keyframe at or before
+    /// its start (≤1 s earlier for Backtrack recordings); ends are frame-exact.
+    static func exportOriginal(_ src: URL, to dest: URL, ranges: [CMTimeRange],
+                               progress: @escaping (Float) -> Void) async throws {
+        let asset = AVURLAsset(url: src)
+        guard let vTrack = try await asset.loadTracks(withMediaType: .video).first,
+              let vFmt = try await vTrack.load(.formatDescriptions).first else { throw BTError.writer("no video") }
+        let aTrack = try await asset.loadTracks(withMediaType: .audio).first
+        let aFmt = try await aTrack?.load(.formatDescriptions).first
+        guard !ranges.isEmpty else { throw BTError.empty }
+
+        // Where each part really starts: the keyframe the reader hands back first.
+        var actual: [CMTimeRange] = []
+        for r in ranges {
+            let reader = try AVAssetReader(asset: asset)
+            reader.timeRange = r
+            let o = AVAssetReaderTrackOutput(track: vTrack, outputSettings: nil)
+            reader.add(o)
+            guard reader.startReading() else { throw reader.error ?? BTError.writer("read") }
+            var start = r.start
+            while let sb = o.copyNextSampleBuffer() {
+                if CMSampleBufferGetNumSamples(sb) > 0 { start = min(ptsOf(sb), r.start); break }
+            }
+            reader.cancelReading()
+            actual.append(CMTimeRange(start: start, end: r.end))
+        }
+
+        try? FileManager.default.removeItem(at: dest)
+        let writer = try AVAssetWriter(outputURL: dest, fileType: .mp4)
+        let total = actual.reduce(0) { $0 + $1.duration.seconds }
+        writer.shouldOptimizeForNetworkUse = total < 600   // instant web preview for clips; skip the extra pass on huge files
+        let vIn = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: vFmt)
+        vIn.expectsMediaDataInRealTime = false
+        vIn.mediaTimeScale = 600
+        writer.add(vIn)
+        var aIn: AVAssetWriterInput?
+        if let aFmt {
+            let a = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: aFmt)
+            a.expectsMediaDataInRealTime = false
+            writer.add(a); aIn = a
+        }
+        guard writer.startWriting() else { throw BTError.writer(writer.error?.localizedDescription ?? "write") }
+        writer.startSession(atSourceTime: .zero)
+
+        let vFeed = PassthroughFeeder(asset: asset, track: vTrack, ranges: actual, isVideo: true)
+        let aFeed = aTrack.map { PassthroughFeeder(asset: asset, track: $0, ranges: actual, isVideo: false) }
+        await withTaskGroup(of: Void.self) { g in
+            g.addTask { await passthroughPump(vIn, vFeed) { t in DispatchQueue.main.async { progress(Float(min(1, t / total))) } } }
+            if let aIn, let aFeed { g.addTask { await passthroughPump(aIn, aFeed) { _ in } } }
+        }
+        if let e = vFeed.error ?? aFeed?.error {
+            writer.cancelWriting(); try? FileManager.default.removeItem(at: dest); throw e
+        }
+        writer.endSession(atSourceTime: CMTime(seconds: total, preferredTimescale: 600))
+        await writer.finishWriting()
+        guard writer.status == .completed else {
+            try? FileManager.default.removeItem(at: dest)
+            throw BTError.writer(writer.error?.localizedDescription ?? "export failed")
+        }
+        let tr = try? await AVURLAsset(url: dest).loadTracks(withMediaType: .video).first?.load(.timeRange)
+        if let tr, tr.duration.seconds < total - 0.5 {
+            try? FileManager.default.removeItem(at: dest)
+            throw BTError.writer(String(format: "Export stopped early (%.0fs of %.0fs) — nothing was saved, try again", tr.duration.seconds, total))
+        }
+        DispatchQueue.main.async { progress(1) }
+    }
+
+    /// The real start times an original-quality export will use (for showing the snap in the UI).
+    static func keyframeStarts(_ src: URL, ranges: [CMTimeRange]) async -> [Double] {
+        let asset = AVURLAsset(url: src)
+        guard let vTrack = try? await asset.loadTracks(withMediaType: .video).first else { return ranges.map { $0.start.seconds } }
+        var out: [Double] = []
+        for r in ranges {
+            guard let reader = try? AVAssetReader(asset: asset) else { out.append(r.start.seconds); continue }
+            reader.timeRange = r
+            let o = AVAssetReaderTrackOutput(track: vTrack, outputSettings: nil)
+            reader.add(o)
+            var start = r.start.seconds
+            if reader.startReading() {
+                while let sb = o.copyNextSampleBuffer() { if CMSampleBufferGetNumSamples(sb) > 0 { start = min(ptsOf(sb).seconds, start); break } }
+            }
+            reader.cancelReading()
+            out.append(start)
+        }
+        return out
+    }
+
+    fileprivate static func passthroughPump(_ input: AVAssetWriterInput, _ feed: PassthroughFeeder, onTime: @escaping (Double) -> Void) async {
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            var done = false
+            input.requestMediaDataWhenReady(on: DispatchQueue(label: "backtrack.passthrough")) {
+                while !done && input.isReadyForMoreMediaData {
+                    guard let sb = feed.next(), input.append(sb) else {
+                        done = true; input.markAsFinished(); c.resume(); return
+                    }
+                    onTime(ptsOf(sb).seconds)
+                }
+            }
+        }
+    }
+}
+
+/// Compressed packets for each part, shifted so the parts butt together.
+final class PassthroughFeeder {
+    private let asset: AVAsset, track: AVAssetTrack, ranges: [CMTimeRange], isVideo: Bool
+    private var idx = -1
+    private var reader: AVAssetReader?
+    private var out: AVAssetReaderTrackOutput?
+    private var offset = CMTime.zero
+    private var lastEnd = CMTime.zero
+    private(set) var error: Error?
+
+    init(asset: AVAsset, track: AVAssetTrack, ranges: [CMTimeRange], isVideo: Bool) {
+        self.asset = asset; self.track = track; self.ranges = ranges; self.isVideo = isVideo
+    }
+
+    func next() -> CMSampleBuffer? {
+        while true {
+            if out == nil {
+                if idx >= 0 { offset = offset + ranges[idx].duration }
+                idx += 1
+                guard idx < ranges.count else { return nil }
+                do {
+                    let r = try AVAssetReader(asset: asset)
+                    r.timeRange = ranges[idx]
+                    let o = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+                    r.add(o)
+                    guard r.startReading() else { throw r.error ?? BTError.writer("read") }
+                    reader = r; out = o
+                } catch { self.error = error; return nil }
+            }
+            guard let sb = out?.copyNextSampleBuffer() else {
+                if let r = reader, r.status == .failed {
+                    error = BTError.writer("Couldn't read the clip (\(r.error?.localizedDescription ?? "unknown"))")
+                    return nil
+                }
+                reader?.cancelReading(); reader = nil; out = nil
+                continue
+            }
+            guard CMSampleBufferGetNumSamples(sb) > 0 else { continue }
+            let range = ranges[idx]
+            let p = ptsOf(sb)
+            let d = CMSampleBufferGetDuration(sb)
+            if isVideo {
+                guard p < range.end - CMTime(value: 1, timescale: 240) else { continue }
+            } else {
+                guard p + d > range.start, p < range.end else { continue }
+            }
+            let shift = range.start - offset            // source time → output time
+            let t = p - shift
+            if !isVideo {
+                guard t >= lastEnd - CMTime(value: 1, timescale: 1000) else { continue }   // no overlapping audio
+                lastEnd = t + d
+            }
+            return Self.shifted(sb, by: shift)
+        }
+    }
+
+    /// Shift every timing entry (PTS and DTS) by the same amount; payload untouched.
+    private static func shifted(_ sb: CMSampleBuffer, by shift: CMTime) -> CMSampleBuffer? {
+        var count: CMItemCount = 0
+        CMSampleBufferGetSampleTimingInfoArray(sb, entryCount: 0, arrayToFill: nil, entriesNeededOut: &count)
+        var timing = [CMSampleTimingInfo](repeating: CMSampleTimingInfo(), count: max(1, count))
+        CMSampleBufferGetSampleTimingInfoArray(sb, entryCount: count, arrayToFill: &timing, entriesNeededOut: &count)
+        for i in timing.indices {
+            if timing[i].presentationTimeStamp.isValid { timing[i].presentationTimeStamp = timing[i].presentationTimeStamp - shift }
+            if timing[i].decodeTimeStamp.isValid { timing[i].decodeTimeStamp = timing[i].decodeTimeStamp - shift }
+        }
+        var o: CMSampleBuffer?
+        CMSampleBufferCreateCopyWithNewTiming(allocator: nil, sampleBuffer: sb, sampleTimingEntryCount: timing.count,
+                                              sampleTimingArray: &timing, sampleBufferOut: &o)
         return o
     }
 }
