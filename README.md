@@ -82,3 +82,19 @@ scripts/             build.sh, test-editor.sh
 
 - Screen Recording permission is granted once per signing identity; keep `BACKTRACK_SIGN_ID` stable across rebuilds or macOS will ask again.
 - Replay saving is a passthrough copy of the buffer segment, so it is instant and lossless.
+
+## Source tour
+
+Twelve Swift files, ~4,700 lines, no third-party dependencies. The layering, from the menu-bar app inward:
+
+- **main.swift** (AppDelegate): owns the NSApplication, the menu, and installs the Carbon global hotkeys via `HotkeyCenter` (RegisterEventHotKey, so no Accessibility permission is ever requested).
+- **MainView.swift** + **UI.swift**: the SwiftUI shell and the small widget kit built on top of it (buttons, segmented control, HUD toasts, a live process meter). `FirstMouseHostingView` makes the panel accept the first click without focus juggling.
+- **AppModel.swift**: the single `@Published` state hub the views bind to — capture permission preflight, running state, buffered seconds/bytes, sharing progress. UI never touches the engine directly.
+- **CaptureEngine.swift**: the core. One ScreenCaptureKit stream feeds one hardware `VTCompressionSession`; output is strictly constant frame rate (every slot on the fixed 1/fps grid gets exactly one frame, static-screen gaps are filled by repeating the last frame), and encoded frames fan out on `sinkQ` to the replay ring buffer and the optional continuous recorder. Frame accounting distinguishes real drops from idle fills (see `BT_DEBUG`).
+- **Media.swift**: the byte-level work — SCK float32 audio down-converted to interleaved 16-bit stereo at 48 kHz (half the size), keyframe detection, mux helpers.
+- **Editor.swift**: a plain-value edit model (`EditState`: trim in/out, split points, removed parts) so undo/redo is literally a stack of snapshots; export is frame-accurate at the original frame rate.
+- **Library.swift / Share.swift**: clip library (Finder-tag favorites, drag-out, rename/trash) and one-click catbox.moe share links.
+
+![Backtrack architecture](docs/architecture.svg)
+
+The diagram is generated from the source tree by `scripts/arch_diagram.py` (`python3 scripts/arch_diagram.py` regenerates it); the arrows mirror the actual call paths, not an idealized design.
